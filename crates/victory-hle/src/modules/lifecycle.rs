@@ -370,6 +370,27 @@ extern "system" fn window_proc(
         wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
         _ => {}
     }
+    // A window whose update region nobody validates is given WM_PAINT again
+    // every time its queue is looked at: the title's loop that empties the
+    // queue (peek, dispatch, until none is left: image +0x24847c2) then never
+    // ends, its main thread waits for it, and the title's own watchdog ends
+    // it 30 s later with a write to address 0 (+0x2215c35) before the first
+    // frame (2026-11-27, 13:09 and 21:27: every start failed until the PC was
+    // restarted; the message found in the loop's MSG was 0xF for the title's
+    // window all eight times looked at). A console title paints nothing by
+    // WM_PAINT: the region is validated here, and the message still reaches
+    // the title. `VICTORY_VALIDATE_PAINT=0`: as before.
+    if message == wm::WM_PAINT {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if *ON.get_or_init(|| std::env::var_os("VICTORY_VALIDATE_PAINT").is_none_or(|v| v != "0")) {
+            // SAFETY: a plain call on the window the message is for.
+            unsafe { windows_sys::Win32::Graphics::Gdi::ValidateRect(hwnd, std::ptr::null()) };
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!("the title's window was asked to paint: its update region is validated (VICTORY_VALIDATE_PAINT=0: not)");
+            }
+        }
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
