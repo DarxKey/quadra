@@ -501,6 +501,17 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
+    /// The host list's epoch ([`HostList::epoch`]) at which `targets` were
+    /// last brought to the render target state, if nothing in the list
+    /// changed since (0: not known). A draw that finds the list at this
+    /// epoch asks for nothing: no texture's state in the list changed, and
+    /// the targets are the same ([`State::set_targets`] forgets it). After
+    /// PR #390 of trustno1-coder/VIctory-NVIDIA (Wiktorxd-1), which kept a
+    /// flag alone; a copy or a read of a bound target between two draws
+    /// moves its state without the flag knowing, and the epoch does know.
+    targets_ready: u64,
+    /// Likewise for `depth`: the epoch and the state it was brought to.
+    depth_ready: (u64, u32),
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1321,7 +1332,29 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
+        // As `*self = State::default()` (the old value is dropped, its
+        // dynamic slots given back), the new one keeping the old one's
+        // emptied vectors and tables instead of growing them again from
+        // nothing in every list (PR #390 of trustno1-coder/VIctory-NVIDIA).
+        let mut old = std::mem::take(self);
+        macro_rules! keep {
+            ($($field:ident),*) => {$(
+                old.$field.clear();
+                self.$field = std::mem::take(&mut old.$field);
+            )*};
+        }
+        keep!(
+            graphics,
+            compute,
+            targets,
+            target_handles,
+            viewports,
+            scissors,
+            ambient_tables,
+            fresh_tables,
+            root_srv_slots,
+            root_uav_slots
+        );
         self.pipeline = pipeline as usize;
     }
 
@@ -1451,6 +1484,8 @@ impl State {
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
+        self.targets_ready = 0;
+        self.depth_ready = (0, 0);
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
@@ -1505,7 +1540,19 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+        // Eight at most in Direct3D 12: on the stack (PR #390 of
+        // trustno1-coder/VIctory-NVIDIA); more, as before.
+        let mut few = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+        let many: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>;
+        let rtvs: &[D3D12_CPU_DESCRIPTOR_HANDLE] = if views.len() <= few.len() {
+            for (to, (texture, desc)) in few.iter_mut().zip(&views) {
+                *to = host.rtv(*texture, desc.as_ref());
+            }
+            &few[..views.len()]
+        } else {
+            many = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+            &many
+        };
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -1831,9 +1878,16 @@ impl State {
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
         const RENDER_TARGET: u32 = 0x4;
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+        // Not again while the list stands at the epoch they were brought
+        // there at ([`State::targets_ready`]; `VICTORY_TARGETS_READY=0`:
+        // every draw asks, as before).
+        let cached = targets_ready();
+        if !cached || self.targets_ready != list.epoch() {
+            for &t in &self.targets {
+                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
         }
+        let targets_at = list.epoch();
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(self.depth as This, false, true);
@@ -1852,8 +1906,14 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            crate::list::ensure_state(list, self.depth as This, state);
+            if !cached || self.depth_ready != (list.epoch(), state) {
+                crate::list::ensure_state(list, self.depth as This, state);
+                self.depth_ready = (list.epoch(), state);
+            }
         }
+        // (What the depth texture needed may have changed the list: the
+        // targets are asked about again at the next draw then.)
+        self.targets_ready = if list.epoch() == targets_at { targets_at } else { 0 };
         true
     }
 
@@ -5068,6 +5128,8 @@ impl State {
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
+        self.targets_ready = 0;
+        self.depth_ready = (0, 0);
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
@@ -5931,6 +5993,14 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
     }
+}
+
+/// Whether a draw skips asking for its targets' and depth texture's states
+/// when the list has not changed since the last draw brought them there
+/// ([`State::targets_ready`]; `VICTORY_TARGETS_READY=0`: every draw asks).
+fn targets_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGETS_READY").is_none_or(|v| v != "0"))
 }
 
 /// The frame [`PASS_FRAME_NANOS`] counts for, and the nanoseconds its runs
