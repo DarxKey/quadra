@@ -893,13 +893,19 @@ fn as_loaded(now: u64, at: usize, load: u64) -> u64 {
     }
 }
 
+/// What the performance counter the title reads is counted from: 0, the
+/// host's own, unless the title's clocks start with the run
+/// (`VICTORY_CLOCK_FROM_START`, `victory-hle`'s clock module, which sets it
+/// before the title runs).
+pub static COUNTER_BASE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
 fn system_timestamp() -> u64 {
     #[cfg(windows)]
     {
-        let mut count = 0;
+        let mut count = 0i64;
         // SAFETY: a valid out pointer.
         unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
-        count as u64
+        (count - COUNTER_BASE.load(std::sync::atomic::Ordering::Relaxed)) as u64
     }
     #[cfg(not(windows))]
     0
