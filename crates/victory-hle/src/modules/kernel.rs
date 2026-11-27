@@ -447,9 +447,18 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// slow one (thread dump in the prison cell, 2026-11-27). With `fast` the
 /// title's 0-7 are the eight fast cores there; where all cores are alike the
 /// order is the host's own and nothing changes.
+///
+/// `cores` (ours, not the default): as `fast`, but one thread of each fast
+/// core before the second thread of any. On a processor whose fast cores
+/// run two threads each and are numbered in pairs (Intel Core i9-13900K:
+/// 0-15 are the eight fast cores' threads, 16-31 the slow cores) `fast`
+/// changes nothing, and the title's eight busiest workers, pinned to 0-7,
+/// share four cores; with `cores` they have one core each (0, 2, ... 14),
+/// its 8-15 the second threads of those cores.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TitleAffinity {
     Fast,
+    Cores,
     Free,
     Keep,
 }
@@ -463,6 +472,7 @@ fn title_affinity() -> TitleAffinity {
             .map(str::trim)
         {
             Some("free") => TitleAffinity::Free,
+            Some("cores") => TitleAffinity::Cores,
             Some("keep") => TitleAffinity::Keep,
             _ => TitleAffinity::Fast,
         }
@@ -523,13 +533,34 @@ fn fast_first() -> Option<&'static [u8]> {
                 // SAFETY: the record's type is CpuSet (the only one there is).
                 let set = unsafe { &info.Anonymous.CpuSet };
                 if set.Group == 0 {
-                    cores.push((set.LogicalProcessorIndex, set.EfficiencyClass));
+                    cores.push((set.LogicalProcessorIndex, set.EfficiencyClass, set.CoreIndex));
                 }
                 at += info.Size as usize;
             }
-            Some(order_fast_first(&cores))
+            Some(if title_affinity() == TitleAffinity::Cores {
+                order_cores_first(&cores)
+            } else {
+                let cores: Vec<(u8, u8)> = cores.iter().map(|c| (c.0, c.1)).collect();
+                order_fast_first(&cores)
+            })
         })
         .as_deref()
+}
+
+/// Logical processor numbers ordered fastest class first, and within a class
+/// each core's first thread before any core's second (then by number), from
+/// `(number, efficiency class, core)` triples (`VICTORY_TITLE_AFFINITY=cores`).
+fn order_cores_first(cores: &[(u8, u8, u8)]) -> Vec<u8> {
+    let mut ranked: Vec<(u8, u8, usize)> = cores
+        .iter()
+        .map(|&(number, class, core)| {
+            // Which thread of its core this is, by number.
+            let rank = cores.iter().filter(|o| o.2 == core && o.0 < number).count();
+            (number, class, rank)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)).then(a.0.cmp(&b.0)));
+    ranked.into_iter().map(|c| c.0).collect()
 }
 
 /// Logical processor numbers ordered fastest first (stable by number), from
@@ -586,6 +617,16 @@ pub extern "system" fn SetThreadGroupAffinity(
         && let Some(order) = fast_first()
     {
         let mapped = remap_mask(asked.Mask, order);
+        // The first few, for the log: what the title asks for on this processor.
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+            tracing::info!(
+                asked = format_args!("{:#x}", asked.Mask),
+                applied = format_args!("{mapped:#x}"),
+                ?mode,
+                "a title thread's processors (VICTORY_TITLE_AFFINITY=fast|cores|free|keep)"
+            );
+        }
         if mapped != 0 {
             asked.Mask = mapped;
         }
@@ -872,6 +913,24 @@ mod tests {
         }
         // Past the host's processors a bit stays where it is.
         assert_eq!(remap_mask(1 << 40, &order), 1 << 40);
+    }
+
+    /// On a Core i9-13900K (0-15: the eight fast cores' two threads each,
+    /// 16-31: the slow cores) `fast` moves nothing; `cores` gives the title's
+    /// 0-7 one fast core each and its 8-15 their second threads.
+    #[test]
+    fn with_cores_the_titles_low_processors_are_one_fast_core_each() {
+        let cores: Vec<(u8, u8, u8)> = (0..32u8).map(|p| if p < 16 { (p, 1, p & !1) } else { (p, 0, p) }).collect();
+        let pairs: Vec<(u8, u8)> = cores.iter().map(|c| (c.0, c.1)).collect();
+        let fast = order_fast_first(&pairs);
+        assert_eq!(remap_mask(0xFF, &fast), 0xFF);
+        let order = order_cores_first(&cores);
+        assert_eq!(&order[..8], [0, 2, 4, 6, 8, 10, 12, 14]);
+        assert_eq!(&order[8..16], [1, 3, 5, 7, 9, 11, 13, 15]);
+        assert_eq!(&order[16..], (16..32).collect::<Vec<u8>>());
+        assert_eq!(remap_mask(0xFF, &order), 0x5555);
+        assert_eq!(remap_mask(0x1F00, &order), 0x2AA);
+        assert_eq!(remap_mask(1 << 13, &order), 1 << 11);
     }
 
     /// The title's idle and lowest threads run below normal; the others as
