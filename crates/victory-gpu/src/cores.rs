@@ -5,6 +5,11 @@
 /// The system's processor sets of group 0: each one's id and its efficiency
 /// class (higher is faster).
 fn cpu_sets() -> Vec<(u32, u8)> {
+    cpu_sets_with_cores().into_iter().map(|(id, class, _)| (id, class)).collect()
+}
+
+/// [`cpu_sets`], and the core each set is a thread of.
+fn cpu_sets_with_cores() -> Vec<(u32, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,7 +29,7 @@ fn cpu_sets() -> Vec<(u32, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass));
+            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex));
         }
         at += info.Size as usize;
     }
@@ -83,6 +88,75 @@ fn helper_priority() -> Option<i32> {
     })
 }
 
+/// Where our threads are asked to run: the fast sets for the threads kept on
+/// them, how many sets there are, and the one set of the submitting thread's
+/// own core, if it has one ([`alone_on`]).
+struct Plan {
+    fast: Vec<u32>,
+    of: usize,
+    alone: Option<u32>,
+}
+
+/// Whether the submitting thread has a physical core to itself
+/// (`VICTORY_SUBMIT_CORE=1`; off unless given).
+///
+/// A frame is as long as that thread's work for it (i9-13900K, RTX 4090: the
+/// thread worked 34.4 ms of a 34.5 ms frame, run F25 of 2026-11-27), and some
+/// seventeen threads of ours are asked onto the eight fast cores' sixteen
+/// processors, the title's own beside them: the second processor of its core
+/// is another busy thread's most of the time, and two threads on one core
+/// each run at well under the speed of one alone. With the switch one fast
+/// core is taken out of what the process's threads run on by default and out
+/// of what the others of ours are kept on, and the submitting thread runs on
+/// one of its processors; the other is left idle.
+fn submit_core() -> bool {
+    std::env::var_os("VICTORY_SUBMIT_CORE").is_some_and(|v| v == "1")
+}
+
+/// Of `sets` (id, class, core): the sets of the last core of the fastest
+/// class (of all, if they are alike), if other cores are left.
+fn alone_on(sets: &[(u32, u8, u8)]) -> Vec<u32> {
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    let Some(core) = sets.iter().filter(|c| c.1 == best).map(|c| c.2).max() else { return Vec::new() };
+    let taken: Vec<u32> = sets.iter().filter(|c| c.2 == core).map(|c| c.0).collect();
+    if taken.len() == sets.len() { Vec::new() } else { taken }
+}
+
+fn plan() -> &'static Plan {
+    static PLAN: std::sync::OnceLock<Plan> = std::sync::OnceLock::new();
+    PLAN.get_or_init(|| {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets};
+        let sets = cpu_sets_with_cores();
+        let plain: Vec<(u32, u8)> = sets.iter().map(|&(id, class, _)| (id, class)).collect();
+        let mut fast = fast_of(&plain);
+        let mut alone = None;
+        if submit_core() {
+            let taken = alone_on(&sets);
+            if let Some(&first) = taken.first() {
+                let rest: Vec<u32> = sets.iter().map(|c| c.0).filter(|id| !taken.contains(id)).collect();
+                // SAFETY: our own process and a list of the system's own set ids.
+                let ok = unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), rest.as_ptr(), rest.len() as u32) };
+                if ok == 0 {
+                    tracing::warn!(error = %std::io::Error::last_os_error(), "a core could not be kept for the submitting thread (VICTORY_SUBMIT_CORE)");
+                } else {
+                    fast.retain(|id| !taken.contains(id));
+                    alone = Some(first);
+                    tracing::info!(kept = taken.len(), others = rest.len(), "one fast core is kept for the submitting thread: the process's other threads run on the rest (VICTORY_SUBMIT_CORE=1)");
+                }
+            }
+        }
+        Plan { fast, of: sets.len(), alone }
+    })
+}
+
+/// Has the plan made before the title's threads start, so that they run on
+/// what it leaves them from the first.
+pub(crate) fn plan_early() {
+    if submit_core() {
+        plan();
+    }
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
     if let Some(priority) = helper_priority() {
@@ -93,11 +167,19 @@ fn ask(what: &str, from: u32) {
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
-        let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
-    });
+    let Plan { fast, of, alone } = plan();
+    if what == "victory-submit"
+        && let Some(id) = alone
+    {
+        // SAFETY: our own thread and one of the system's own set ids.
+        let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), id, 1) };
+        if ok == 0 {
+            tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be given a core of its own");
+        } else {
+            tracing::info!(what, set = *id, "the thread has a fast core of its own (VICTORY_SUBMIT_CORE=1)");
+        }
+        return;
+    }
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
         return;
@@ -170,5 +252,17 @@ mod tests {
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    #[test]
+    fn the_core_kept_alone_is_the_last_of_the_fast_ones() {
+        // Two fast cores of two threads each, two slow cores.
+        let sets = [(256, 1, 0), (257, 1, 0), (258, 1, 2), (259, 1, 2), (260, 0, 4), (261, 0, 5)];
+        assert_eq!(alone_on(&sets), [258, 259]);
+        // All alike: the last core.
+        assert_eq!(alone_on(&[(256, 0, 0), (257, 0, 0), (258, 0, 2), (259, 0, 2)]), [258, 259]);
+        // One core only: nothing is left for the others.
+        assert!(alone_on(&[(256, 0, 0), (257, 0, 0)]).is_empty());
+        assert!(alone_on(&[]).is_empty());
     }
 }
