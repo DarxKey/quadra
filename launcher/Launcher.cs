@@ -22,6 +22,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Globalization;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -32,55 +33,46 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Foxhound launcher")]
 [assembly: AssemblyProduct("Foxhound")]
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyDescription("Settings and start for the foxhound layer")]
+[assembly: AssemblyCompany("readmet3xt-lab")]
+[assembly: AssemblyCopyright("GPL-3.0-or-later")]
+[assembly: AssemblyVersion("0.2.1.0")]
+[assembly: AssemblyFileVersion("0.2.1.0")]
 
 namespace Foxhound
 {
+    // The launcher reads no keys, changes no other program's window and starts no system tools: the
+    // game's own window tells it of F1 and F2 (VICTORY_LAUNCHER_KEYS) and takes its display mode itself
+    // (VICTORY_DISPLAY). Those things, done from outside the game, made antivirus programs flag it.
     static class Native
     {
-        [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
-        [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-        [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
-        [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO i);
-        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr h, int i, IntPtr v);
-        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr h, int i);
-        [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
-        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-        [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
-        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-        [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
-        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-        [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
-        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
-        [DllImport("user32.dll")] public static extern bool ClipCursor(IntPtr rect);
-        [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
-        [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    }
 
-        public const int GWL_STYLE = -16;
-        public const long WS_POPUP_VISIBLE = 0x90000000L;
-        public const uint SWP_FRAMECHANGED_SHOW = 0x0060;
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")] class ShellLinkObject { }
 
-        // Puts a window in front even when this program is not in front itself.
-        public static void Front(IntPtr h)
-        {
-            uint pid;
-            uint fg = GetWindowThreadProcessId(GetForegroundWindow(), out pid);
-            uint me = GetCurrentThreadId();
-            AttachThreadInput(me, fg, true);
-            BringWindowToTop(h);
-            SetForegroundWindow(h);
-            AttachThreadInput(me, fg, false);
-        }
-
-        public static uint ProcessOf(IntPtr h)
-        {
-            uint pid;
-            GetWindowThreadProcessId(h, out pid);
-            return pid;
-        }
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
+    interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int max, IntPtr data, uint flags);
+        void GetIDList(out IntPtr list);
+        void SetIDList(IntPtr list);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder name, int max);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder dir, int max);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string dir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int max);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+        void GetHotkey(out short key);
+        void SetHotkey(short key);
+        void GetShowCmd(out int cmd);
+        void SetShowCmd(int cmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int max, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+        void Resolve(IntPtr window, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string file);
     }
 
     // launcher.ini: key=value lines; in a value a line break is written as \n, a backslash as two.
@@ -211,11 +203,11 @@ namespace Foxhound
                 new Opt("framegen", "Frame Generation", false, "0",
                     new string[] { "0", "1" },
                     new string[] { "Off", "On (RTX 40 or later, needs DLSS)" },
-                    "DLSS Frame Generation: every second frame shown is made by the card (smoother, not more responsive). Needs DLSS on and hardware-accelerated GPU scheduling in Windows."),
-                new Opt("display", "Display", true, "fullscreen",
+                    "DLSS Frame Generation: every second frame shown is made by the card (smoother, not more responsive). Needs DLSS on and hardware-accelerated GPU scheduling in Windows. Experimental: one report of the title stopping at its first loading with it on (RTX 4090)."),
+                new Opt("display", "Display", false, "fullscreen",
                     new string[] { "fullscreen", "borderless", "windowed" },
                     new string[] { "Fullscreen (borderless, fills the monitor)", "Borderless window", "Window with a title bar (shows fps)" },
-                    "How the game's window is shown. Changes at once, also while playing. Exclusive fullscreen is not available."),
+                    "How the game's window is shown (the game sets it when it starts). Exclusive fullscreen is not available."),
                 new Opt("vram", "VRAM limit", false, "auto",
                     new string[] { "auto", "6", "8", "10", "12", "16", "20", "24" },
                     new string[] { "Auto (what Windows gives; card: " + cardText + ")", "6 GB", "8 GB", "10 GB", "12 GB", "16 GB", "20 GB", "24 GB" },
@@ -267,7 +259,7 @@ namespace Foxhound
         public static readonly string[] NotOfShaders = {
             "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_VRAM_BUDGET_MB",
             "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
-            "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR",
+            "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -317,6 +309,10 @@ namespace Foxhound
             string textures = s.Get("textures", "auto");
             if (textures == "ondemand" || (textures == "auto" && gb > 0 && gb < 11)) env["VICTORY_LEVELS_ON_DEMAND"] = "1";
             env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
+            env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
+            env["VICTORY_LAUNCHER_KEYS"] = "1";
+            if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
+            env["VICTORY_CONTROLS_FILE"] = ControlSet.FilePath;
             string fps = s.Get("fps", "title");
             if (fps == "40") env["VICTORY_FRAME_INTERVAL_MS"] = "25";
             else if (fps == "60") env["VICTORY_FRAME_INTERVAL_MS"] = "16.667";
@@ -557,6 +553,252 @@ namespace Foxhound
     }
 
     // The settings while playing (F1).
+    // The keyboard and mouse controls: %LOCALAPPDATA%\foxhound\controls.txt. The game reads it
+    // (VICTORY_CONTROLS_FILE) when it starts and again within half a second of every change.
+    // Lines "<function> <key> <key>" (virtual keys in hex, 0 for none), "mouse 0|1",
+    // "sensitivity <x>", "invert_y 0|1", "deadzone <x>". A gamepad works beside them.
+    class ControlSet
+    {
+        public static readonly string FilePath = Path.Combine(Store.Dir, "controls.txt");
+        public static readonly string[] Names = {
+            "menu", "view", "a", "b", "x", "y", "up", "down", "left", "right", "lb", "rb",
+            "ls", "rs", "lt", "rt", "move_up", "move_down", "move_left", "move_right",
+            "look_up", "look_down", "look_left", "look_right",
+        };
+        public static readonly string[] Labels = {
+            "Menu (Start)", "View (Back)", "A", "B", "X", "Y", "D-pad up", "D-pad down", "D-pad left", "D-pad right",
+            "Left bumper (LB)", "Right bumper (RB)", "Left stick click (LS)", "Right stick click (RS)",
+            "Left trigger (LT)", "Right trigger (RT)", "Move forward", "Move back", "Move left", "Move right",
+            "Look up", "Look down", "Look left", "Look right",
+        };
+        // The same as the game's own defaults (gameinput.rs, FUNCTIONS).
+        static readonly int[] Defaults = {
+            0x1B, 0, 0x09, 0, 0x0D, 0x20, 0x08, 0, 0x58, 0, 0x59, 0, 0x26, 0, 0x28, 0, 0x25, 0, 0x27, 0,
+            0x51, 0, 0x45, 0, 0x46, 0x10, 0x48, 0x04, 0x5A, 0x02, 0x43, 0x01,
+            0x57, 0, 0x53, 0, 0x41, 0, 0x44, 0, 0x49, 0, 0x4B, 0, 0x4A, 0, 0x4C, 0,
+        };
+        public readonly int[] Keys = new int[48];
+        public bool Mouse = true;
+        public double Sensitivity = 1.0;
+        public bool InvertY;
+        public double Deadzone = 0.2;
+
+        public ControlSet() { Reset(); }
+
+        public void Reset()
+        {
+            Array.Copy(Defaults, Keys, Keys.Length);
+            Mouse = true; Sensitivity = 1.0; InvertY = false; Deadzone = 0.2;
+        }
+
+        public static ControlSet Load()
+        {
+            ControlSet c = new ControlSet();
+            if (!File.Exists(FilePath)) return c;
+            try
+            {
+                foreach (string line in File.ReadAllLines(FilePath))
+                {
+                    string[] w = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (w.Length < 2) continue;
+                    double v;
+                    if (w[0] == "mouse") c.Mouse = w[1] != "0";
+                    else if (w[0] == "invert_y") c.InvertY = w[1] == "1";
+                    else if (w[0] == "sensitivity" && double.TryParse(w[1], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) c.Sensitivity = v;
+                    else if (w[0] == "deadzone" && double.TryParse(w[1], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) c.Deadzone = v;
+                    else
+                    {
+                        int i = Array.IndexOf(Names, w[0]);
+                        if (i < 0) continue;
+                        for (int k = 0; k < 2; k++)
+                        {
+                            int key = 0;
+                            if (k + 1 < w.Length) int.TryParse(w[k + 1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out key);
+                            c.Keys[2 * i + k] = key & 0xFF;
+                        }
+                    }
+                }
+            }
+            catch (IOException) { }
+            return c;
+        }
+
+        public void Save()
+        {
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < Names.Length; i++)
+                b.AppendFormat(CultureInfo.InvariantCulture, "{0} {1:X2} {2:X2}\n", Names[i], Keys[2 * i], Keys[2 * i + 1]);
+            b.AppendFormat(CultureInfo.InvariantCulture, "mouse {0}\nsensitivity {1:0.##}\ninvert_y {2}\ndeadzone {3:0.##}\n",
+                Mouse ? 1 : 0, Sensitivity, InvertY ? 1 : 0, Deadzone);
+            try { Directory.CreateDirectory(Store.Dir); File.WriteAllText(FilePath, b.ToString()); }
+            catch (IOException) { }
+        }
+
+        public static string KeyName(int vk)
+        {
+            switch (vk)
+            {
+                case 0: return "-";
+                case 0x01: return "Mouse left";
+                case 0x02: return "Mouse right";
+                case 0x04: return "Mouse middle";
+                case 0x05: return "Mouse side 1";
+                case 0x06: return "Mouse side 2";
+                case 0x08: return "Backspace";
+                case 0x09: return "Tab";
+                case 0x0D: return "Enter";
+                case 0x10: return "Shift";
+                case 0x11: return "Ctrl";
+                case 0x12: return "Alt";
+                case 0x14: return "Caps Lock";
+                case 0x1B: return "Esc";
+                case 0x20: return "Space";
+                case 0x21: return "Page Up";
+                case 0x22: return "Page Down";
+                case 0x23: return "End";
+                case 0x24: return "Home";
+                case 0x25: return "Left";
+                case 0x26: return "Up";
+                case 0x27: return "Right";
+                case 0x28: return "Down";
+                case 0x2D: return "Insert";
+                case 0x2E: return "Delete";
+            }
+            if ((vk >= 0x30 && vk <= 0x39) || (vk >= 0x41 && vk <= 0x5A)) return ((char)vk).ToString();
+            if (vk >= 0x60 && vk <= 0x69) return "Num " + (vk - 0x60);
+            if (vk >= 0x70 && vk <= 0x87) return "F" + (vk - 0x6F);
+            return ((Keys)vk).ToString();
+        }
+    }
+
+    // Keys and mouse buttons for each pad function, and the mouse's camera settings. Each change
+    // is saved at once (a running game takes it within half a second).
+    class ControlsForm : Form
+    {
+        readonly ControlSet set = ControlSet.Load();
+        readonly Button[] cells = new Button[48];
+        readonly Label hint;
+        readonly CheckBox mouse, invert;
+        readonly NumericUpDown sensitivity;
+        Button listening;
+        bool justBound;
+        bool filling;   // (setting the boxes saves nothing)
+
+        public ControlsForm(bool overGame)
+        {
+            Text = "Foxhound controls";
+            FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false;
+            ShowInTaskbar = false; TopMost = overGame; KeyPreview = true;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Theme.Back; ForeColor = Theme.Text; Font = Theme.Body;
+            AutoScaleDimensions = new SizeF(96f, 96f); AutoScaleMode = AutoScaleMode.Dpi;
+            Label head = Theme.Label("Controls: keyboard and mouse", Theme.Head, Theme.Text);
+            head.Location = new Point(24, 16);
+            hint = Theme.Label("Click a key, then press a key or a mouse button for it. Delete clears it. A gamepad works beside these.", Theme.Small, Theme.Dim);
+            hint.Location = new Point(26, 54);
+            Controls.AddRange(new Control[] { head, hint });
+            for (int i = 0; i < 24; i++)
+            {
+                int col = i / 12, row = i % 12;
+                int x = 24 + col * 440, y = 84 + row * 32;
+                Label l = Theme.Label(ControlSet.Labels[i], Theme.Body, Theme.Text);
+                l.Location = new Point(x, y + 6);
+                Controls.Add(l);
+                for (int k = 0; k < 2; k++)
+                {
+                    Button b = Theme.Button("", false);
+                    b.Height = 28; b.Width = 118;
+                    b.Location = new Point(x + 170 + k * 126, y);
+                    b.Tag = 2 * i + k;
+                    b.Click += delegate(object sender, EventArgs e) { Clicked((Button)sender); };
+                    b.MouseDown += delegate(object sender, MouseEventArgs e) { Pressed((Button)sender, e); };
+                    cells[2 * i + k] = b;
+                    Controls.Add(b);
+                }
+            }
+            int my = 84 + 12 * 32 + 14;
+            mouse = new CheckBox(); mouse.Text = "The mouse turns the camera (the cursor is hidden over the game)";
+            mouse.AutoSize = true; mouse.ForeColor = Theme.Text; mouse.Location = new Point(26, my);
+            mouse.CheckedChanged += delegate { if (filling) return; set.Mouse = mouse.Checked; set.Save(); };
+            Label sl = Theme.Label("Sensitivity", Theme.Body, Theme.Text);
+            sl.Location = new Point(26, my + 34);
+            sensitivity = new NumericUpDown();
+            sensitivity.DecimalPlaces = 1; sensitivity.Increment = 0.1m; sensitivity.Minimum = 0.1m; sensitivity.Maximum = 5m;
+            sensitivity.Width = 70; sensitivity.Location = new Point(110, my + 31);
+            sensitivity.ValueChanged += delegate { if (filling) return; set.Sensitivity = (double)sensitivity.Value; set.Save(); };
+            invert = new CheckBox(); invert.Text = "Invert vertical"; invert.AutoSize = true; invert.ForeColor = Theme.Text;
+            invert.Location = new Point(210, my + 33);
+            invert.CheckedChanged += delegate { if (filling) return; set.InvertY = invert.Checked; set.Save(); };
+            Button defaults = Theme.Button("Defaults", false);
+            defaults.Width = 120; defaults.Location = new Point(24 + 880 - 254, my + 26);
+            defaults.Click += delegate { set.Reset(); set.Save(); Fill(); };
+            Button done = Theme.Button("Done", true);
+            done.Width = 120; done.Location = new Point(24 + 880 - 120, my + 26);
+            done.Click += delegate { Close(); };
+            Controls.AddRange(new Control[] { mouse, sl, sensitivity, invert, defaults, done });
+            ClientSize = new Size(24 + 880 + 24, my + 26 + 34 + 20);
+            Fill();
+        }
+
+        void Fill()
+        {
+            filling = true;
+            for (int n = 0; n < 48; n++) cells[n].Text = ControlSet.KeyName(set.Keys[n]);
+            mouse.Checked = set.Mouse;
+            sensitivity.Value = Math.Max(sensitivity.Minimum, Math.Min(sensitivity.Maximum, (decimal)set.Sensitivity));
+            invert.Checked = set.InvertY;
+            filling = false;
+        }
+
+        void Clicked(Button b)
+        {
+            if (justBound) { justBound = false; return; }
+            if (listening != null) listening.Text = ControlSet.KeyName(set.Keys[(int)listening.Tag]);
+            listening = b;
+            b.Text = "press a key...";
+        }
+
+        // While a key is being chosen, a mouse button pressed over it is the choice.
+        void Pressed(Button b, MouseEventArgs e)
+        {
+            if (listening == null) return;
+            int vk = e.Button == MouseButtons.Left ? 0x01 : e.Button == MouseButtons.Right ? 0x02 : e.Button == MouseButtons.Middle ? 0x04
+                : e.Button == MouseButtons.XButton1 ? 0x05 : e.Button == MouseButtons.XButton2 ? 0x06 : 0;
+            if (vk == 0) return;
+            justBound = e.Button == MouseButtons.Left;
+            Bind(vk);
+        }
+
+        void Bind(int vk)
+        {
+            int n = (int)listening.Tag;
+            set.Keys[n] = vk;
+            set.Save();
+            listening.Text = ControlSet.KeyName(vk);
+            listening = null;
+            string also = "";
+            for (int m = 0; m < 48; m++)
+                if (vk != 0 && m != n && set.Keys[m] == vk) also += (also.Length > 0 ? ", " : "") + ControlSet.Labels[m / 2];
+            hint.Text = also.Length > 0 ? ControlSet.KeyName(vk) + " is also: " + also + "." : "Saved.";
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (listening != null)
+            {
+                Keys k = keyData & System.Windows.Forms.Keys.KeyCode;
+                if (k == System.Windows.Forms.Keys.F1 || k == System.Windows.Forms.Keys.F2)
+                {
+                    hint.Text = "F1 and F2 belong to the launcher (settings, frame capture).";
+                    return true;
+                }
+                Bind(k == System.Windows.Forms.Keys.Delete ? 0 : (int)k & 0xFF);
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+    }
+
     class MenuForm : Form
     {
         readonly OptionsPanel panel;
@@ -587,23 +829,26 @@ namespace Foxhound
             other.Location = new Point(30, 88 + panel.Height + 22);
             int by = 88 + panel.Height + 52;
             Button back = Theme.Button("Back to the game", true);
-            back.Location = new Point(28, by); back.Width = 190;
+            back.Location = new Point(28, by); back.Width = 160;
+            Button keys = Theme.Button("Controls", false);
+            keys.Location = new Point(198, by); keys.Width = 130;
+            keys.Click += delegate { using (ControlsForm f = new ControlsForm(true)) f.ShowDialog(this); };
             back.Click += delegate { if (Back != null) Back(); };
             Button restart = Theme.Button("Restart the game", false);
-            restart.Location = new Point(232, by); restart.Width = 190;
+            restart.Location = new Point(338, by); restart.Width = 150;
             restart.Click += delegate
             {
                 if (Ask("Restart the game now?\n\nSettings marked \"after restart\" take effect. Progress since the title's last save is lost.") && Restart != null) Restart();
             };
             Button quit = Theme.Button("Quit the game", false);
-            quit.Location = new Point(436, by); quit.Width = 216;
+            quit.Location = new Point(498, by); quit.Width = 154;
             quit.Click += delegate
             {
                 if (Ask("Quit the game?\n\nProgress since the title's last save is lost.") && Quit != null) Quit();
             };
-            Controls.AddRange(new Control[] { head, note, panel, waiting, other, back, restart, quit });
+            Controls.AddRange(new Control[] { head, note, panel, waiting, other, back, keys, restart, quit });
             ClientSize = new Size(680, by + 34 + 26);
-            KeyDown += delegate(object sender, KeyEventArgs e) { if (e.KeyCode == Keys.Escape && Back != null) Back(); };
+            KeyDown += delegate(object sender, KeyEventArgs e) { if ((e.KeyCode == Keys.Escape || e.KeyCode == Keys.F1) && Back != null) Back(); };
             Paint += delegate(object sender, PaintEventArgs e)
             {
                 using (Pen p = new Pen(Theme.Accent)) e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
@@ -643,25 +888,23 @@ namespace Foxhound
         StreamWriter log;
         string logPath = "";
         IntPtr window = IntPtr.Zero;
-        DateTime windowSeen;
-        int displayApplied;    // how often "Display" was applied to this window
-        bool haveOriginal;
-        Native.RECT originalRect, originalClient;
-        IntPtr originalStyle;
-        bool f1Down, f2Down;
         bool quitting;
 
         string Victory { get { return Path.Combine(here, Settings.Diag(store) ? "victory-diag.exe" : "victory.exe"); } }
 
         readonly bool playAtOnce;
+        readonly bool prepareOnly;
 
         // Arguments: --game <folder or executable> sets the game folder; --play starts at once
-        // with the saved settings (for a shortcut that skips this window).
+        // with the saved settings (for a shortcut that skips this window); --prepare translates the
+        // shaders and compiles the pipelines with the saved settings, then closes without starting
+        // the game.
         public MainForm(string[] args)
         {
             for (int n = 0; n < args.Length; n++)
             {
                 if (args[n] == "--play") playAtOnce = true;
+                else if (args[n] == "--prepare") { playAtOnce = true; prepareOnly = true; }
                 else if (args[n] == "--game" && n + 1 < args.Length)
                 {
                     string given = args[++n];
@@ -706,18 +949,21 @@ namespace Foxhound
             status.Location = new Point(x, y); status.Size = new Size(w, 34);
             y += 38;
             Button play = Theme.Button("Play", true);
-            play.Location = new Point(x, y); play.Size = new Size(210, 40);
+            play.Location = new Point(x, y); play.Size = new Size(200, 40);
+            Button keys = Theme.Button("Controls", false);
+            keys.Location = new Point(x + 212, y + 3); keys.Width = 104;
+            keys.Click += delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); };
             play.Click += delegate { Play(); };
             Button shortcut = Theme.Button("Desktop shortcut", false);
-            shortcut.Location = new Point(x + 224, y + 3); shortcut.Width = 130;
+            shortcut.Location = new Point(x + 324, y + 3); shortcut.Width = 128;
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
             Button logs = Theme.Button("Logs", false);
-            logs.Location = new Point(x + 364, y + 3); logs.Width = 100;
+            logs.Location = new Point(x + 460, y + 3); logs.Width = 64;
             logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
             Button quit = Theme.Button("Close", false);
-            quit.Location = new Point(x + 474, y + 3); quit.Width = 126;
+            quit.Location = new Point(x + 532, y + 3); quit.Width = 68;
             quit.Click += delegate { Close(); };
-            Controls.AddRange(new Control[] { head, sub, panel, extraLabel, extraBox, status, play, shortcut, logs, quit });
+            Controls.AddRange(new Control[] { head, sub, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
             ClientSize = new Size(w + 2 * x, y + 62);
             AcceptButton = play;
             watch.Interval = 40;
@@ -860,14 +1106,11 @@ namespace Foxhound
             try
             {
                 string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Foxhound.lnk");
-                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-                object shell = Activator.CreateInstance(shellType);
-                object link = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { path });
-                Type t = link.GetType();
-                t.InvokeMember("TargetPath", BindingFlags.SetProperty, null, link, new object[] { Application.ExecutablePath });
-                t.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, link, new object[] { here });
-                t.InvokeMember("Description", BindingFlags.SetProperty, null, link, new object[] { "Foxhound launcher" });
-                t.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
+                IShellLinkW link = (IShellLinkW)new ShellLinkObject();
+                link.SetPath(Application.ExecutablePath);
+                link.SetWorkingDirectory(here);
+                link.SetDescription("Foxhound launcher");
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(path, false);
                 return true;
             }
             catch (Exception) { return false; }
@@ -888,8 +1131,8 @@ namespace Foxhound
             string console = Settings.SeriesS(store) ? "series-s" : "series-x";
             cancelled = false;
             loading = new LoadingForm();
-            loading.Skipped += delegate { KillTree(tool); };
-            loading.Cancelled += delegate { cancelled = true; KillTree(tool); KillTree(game); };
+            loading.Skipped += delegate { EndProcess(tool); };
+            loading.Cancelled += delegate { cancelled = true; EndProcess(tool); EndProcess(game); };
             loading.Show();
             Hide();
             Thread t = new Thread(delegate() { Prepare(exe, console, env); });
@@ -933,6 +1176,8 @@ namespace Foxhound
                 {
                     int total = 0;
                     int.TryParse(store.Get("shader_total", "0"), out total);
+                    // The title 1.0.2.1 has 25,758 (before a first pass has counted them here).
+                    if (total == 0) total = 25758;
                     int last = 0;
                     Stage("Translating the title's shaders", "Once per version of Foxhound and set of switches: a few minutes.", -1, 0);
                     int code = RunTool("shaders \"" + Path.GetDirectoryName(exe) + "\"", toolEnv, prepLog, delegate(string line)
@@ -966,6 +1211,11 @@ namespace Foxhound
                 });
                 Ui(delegate { if (loading != null) loading.CanSkip(false); });
                 if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
+                if (prepareOnly)
+                {
+                    Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
+                    return;
+                }
                 Stage("Starting the title", known == 0
                     ? "First run on this PC: every scene compiles its pipelines the first time it is shown. For about a minute each the picture is slow and objects are missing. This is remembered; the next start compiles them here, ahead. F1 while playing: settings."
                     : "The window appears in about half a minute. F1 while playing: settings, restart, quit.", -1, 0);
@@ -1020,15 +1270,16 @@ namespace Foxhound
             }
         }
 
-        static void KillTree(Process p)
+        // Ends a tool or the game. The processes `victory warm` starts end by themselves at their
+        // next line once the one that started them is gone.
+        static void EndProcess(Process p)
         {
             if (p == null) return;
             try
             {
                 if (p.HasExited) return;
-                ProcessStartInfo i = new ProcessStartInfo("taskkill.exe", "/PID " + p.Id + " /T /F");
-                i.UseShellExecute = false; i.CreateNoWindow = true;
-                using (Process k = Process.Start(i)) k.WaitForExit(5000);
+                p.Kill();
+                p.WaitForExit(5000);
             }
             catch (Exception) { }
         }
@@ -1055,6 +1306,11 @@ namespace Foxhound
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
                     if (e.Data == null) return;
+                    if (e.Data.StartsWith("victory-key ", StringComparison.Ordinal))
+                    {
+                        string key = e.Data.Substring(12).Trim();
+                        Ui(delegate { GameKey(key); });
+                    }
                     lock (w) { try { w.WriteLine(e.Data); } catch (ObjectDisposedException) { } }
                 };
                 p2.OutputDataReceived += on;
@@ -1063,7 +1319,7 @@ namespace Foxhound
                 p2.BeginOutputReadLine(); p2.BeginErrorReadLine();
                 game = p2;
                 SetPriority();
-                window = IntPtr.Zero; displayApplied = 0; haveOriginal = false; f1Down = false;
+                window = IntPtr.Zero;
                 watch.Start();
             }
             catch (Exception e)
@@ -1086,6 +1342,26 @@ namespace Foxhound
             Activate();
         }
 
+        // The last "Error: ..." line the game wrote, with a space in front; "" if none.
+        string LastError()
+        {
+            try
+            {
+                // The game's output is read to its end first.
+                if (game != null) game.WaitForExit();
+                string found = "";
+                using (FileStream f = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (StreamReader r = new StreamReader(f))
+                {
+                    string line;
+                    while ((line = r.ReadLine()) != null)
+                        if (line.StartsWith("Error: ", StringComparison.Ordinal)) found = line.Substring(7);
+                }
+                return found.Length > 0 ? "\n\n" + found + "\n\n" : "";
+            }
+            catch (Exception) { return ""; }
+        }
+
         // ---- while the title runs (every 40 ms) ----
 
         void Watch()
@@ -1097,7 +1373,7 @@ namespace Foxhound
                 try { code = game.ExitCode; } catch (InvalidOperationException) { }
                 if (quitting) { Application.Exit(); return; }
                 BackToLauncher(window == IntPtr.Zero
-                    ? "The title ended before its window appeared (code " + code + "). The reason is at the end of the newest log (Logs)."
+                    ? "The title ended before its window appeared (code " + code + ")." + LastError() + " The rest is at the end of the newest log (Logs)."
                     : "The title ended (code " + code + "). Log: " + Path.GetFileName(logPath));
                 return;
             }
@@ -1106,29 +1382,22 @@ namespace Foxhound
                 game.Refresh();
                 IntPtr h = game.MainWindowHandle;
                 if (h == IntPtr.Zero) return;
-                window = h; windowSeen = DateTime.Now;
+                window = h;
                 if (loading != null) { loading.Close(); loading = null; }
             }
-            if (!Native.IsWindow(window)) { window = IntPtr.Zero; return; }
-            // The window is given its size by the title in its first seconds: "Display" is
-            // applied 3 s after it appeared, and once more at 10 s.
-            double age = (DateTime.Now - windowSeen).TotalSeconds;
-            if ((displayApplied == 0 && age >= 3) || (displayApplied == 1 && age >= 10))
+        }
+
+        // A key the game's window was given (its line "victory-key F1" on standard output).
+        void GameKey(string key)
+        {
+            if (game == null) return;
+            if (key == "F1")
             {
-                ApplyDisplay(displayApplied == 0);
-                displayApplied++;
-            }
-            bool down = (Native.GetAsyncKeyState(0x70) & 0x8000) != 0;   // F1
-            if (down && !f1Down)
-            {
-                uint front = Native.ProcessOf(Native.GetForegroundWindow());
                 if (menu != null && menu.Visible) CloseMenu();
-                else if (front == (uint)game.Id) OpenMenu();
+                else OpenMenu();
             }
-            f1Down = down;
             // F2 (diagnostics build): the frame being drawn is saved.
-            bool save = (Native.GetAsyncKeyState(0x71) & 0x8000) != 0;
-            if (save && !f2Down && Settings.Diag(store) && Native.ProcessOf(Native.GetForegroundWindow()) == (uint)game.Id)
+            else if (key == "F2" && Settings.Diag(store))
             {
                 try
                 {
@@ -1138,50 +1407,6 @@ namespace Foxhound
                 }
                 catch (IOException) { }
             }
-            f2Down = save;
-        }
-
-        Native.RECT Monitor(out Native.RECT work)
-        {
-            Native.MONITORINFO info = new Native.MONITORINFO();
-            info.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO));
-            Native.GetMonitorInfo(Native.MonitorFromWindow(window, 2), ref info);
-            work = info.rcWork;
-            return info.rcMonitor;
-        }
-
-        void ApplyDisplay(bool front)
-        {
-            if (window == IntPtr.Zero || !Native.IsWindow(window)) return;
-            if (!haveOriginal)
-            {
-                Native.GetWindowRect(window, out originalRect);
-                Native.GetClientRect(window, out originalClient);
-                originalStyle = Native.GetWindowLongPtr(window, Native.GWL_STYLE);
-                haveOriginal = true;
-            }
-            Native.RECT work;
-            Native.RECT m = Monitor(out work);
-            string mode = store.Get("display", "fullscreen");
-            if (mode == "fullscreen")
-            {
-                Native.SetWindowLongPtr(window, Native.GWL_STYLE, new IntPtr(Native.WS_POPUP_VISIBLE));
-                Native.SetWindowPos(window, IntPtr.Zero, m.Left, m.Top, m.Right - m.Left, m.Bottom - m.Top, Native.SWP_FRAMECHANGED_SHOW);
-            }
-            else
-            {
-                bool border = mode == "windowed";
-                // The picture's own size, made smaller (same shape) where the monitor is smaller.
-                int cw = Math.Max(originalClient.Right, 320), ch = Math.Max(originalClient.Bottom, 180);
-                int frameW = border ? (originalRect.Right - originalRect.Left) - originalClient.Right : 0;
-                int frameH = border ? (originalRect.Bottom - originalRect.Top) - originalClient.Bottom : 0;
-                Native.RECT area = border ? work : m;
-                double fit = Math.Min(1.0, Math.Min((area.Right - area.Left - frameW) / (double)cw, (area.Bottom - area.Top - frameH) / (double)ch));
-                int ww = (int)(cw * fit) + frameW, wh = (int)(ch * fit) + frameH;
-                Native.SetWindowLongPtr(window, Native.GWL_STYLE, border ? originalStyle : new IntPtr(Native.WS_POPUP_VISIBLE));
-                Native.SetWindowPos(window, IntPtr.Zero, area.Left + (area.Right - area.Left - ww) / 2, area.Top + (area.Bottom - area.Top - wh) / 2, ww, wh, Native.SWP_FRAMECHANGED_SHOW);
-            }
-            if (front) Native.Front(window);
         }
 
         void SetPriority()
@@ -1203,7 +1428,6 @@ namespace Foxhound
                 menu.Back += CloseMenu;
                 menu.Changed += delegate(Opt o)
                 {
-                    if (o.Key == "display") { ApplyDisplay(false); PlaceMenu(); Native.Front(menu.Handle); }
                     if (o.Key == "priority") SetPriority();
                 };
                 menu.Restart += delegate { RestartGame(); };
@@ -1211,22 +1435,20 @@ namespace Foxhound
             }
             menu.Refill();
             PlaceMenu();
-            Native.ClipCursor(IntPtr.Zero);
             menu.Show();
-            Native.Front(menu.Handle);
+            menu.Activate();
         }
 
         void PlaceMenu()
         {
-            Native.RECT work;
-            Native.RECT m = Monitor(out work);
-            menu.Location = new Point(m.Left + (m.Right - m.Left - menu.Width) / 2, m.Top + (m.Bottom - m.Top - menu.Height) / 2);
+            Rectangle m = window != IntPtr.Zero ? Screen.FromHandle(window).Bounds : Screen.PrimaryScreen.Bounds;
+            menu.Location = new Point(m.Left + (m.Width - menu.Width) / 2, m.Top + (m.Height - menu.Height) / 2);
         }
 
         void CloseMenu()
         {
             if (menu != null) menu.Hide();
-            if (window != IntPtr.Zero && Native.IsWindow(window)) Native.Front(window);
+            if (window != IntPtr.Zero) Native.SetForegroundWindow(window);
         }
 
         // Asks the window to close, then ends the process (the title has no way out of its own).
@@ -1237,7 +1459,7 @@ namespace Foxhound
             if (p == null) return;
             try
             {
-                if (!p.HasExited) { p.CloseMainWindow(); if (!p.WaitForExit(2500)) KillTree(p); p.WaitForExit(5000); }
+                if (!p.HasExited) { p.CloseMainWindow(); if (!p.WaitForExit(2500)) EndProcess(p); p.WaitForExit(5000); }
             }
             catch (Exception) { }
         }

@@ -40,6 +40,41 @@ fn check_cpu_features() -> Result<()> {
 
 /// The executable a run was pointed at: the file itself, or, given a folder, the one
 /// executable in it (of several, the one whose name begins with `game`).
+/// What to tell when the executable is not the retail build that the 1440p
+/// and DLSS patches know: often it is that build, changed in place by
+/// another tool (an FPS unlock changed 6 bytes and kept the stock file as
+/// `.exe.bak`: issue #6 of the public repository). A file beside it whose
+/// name begins as the executable's, of the same size, that hashes to the
+/// retail build is named.
+fn changed_copy(exe: &Path) -> String {
+    let len = std::fs::metadata(exe).map_or(0, |m| m.len());
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let stock = exe
+        .parent()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.as_path() != exe
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().starts_with(&stem))
+                && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == len)
+        })
+        .find(|p| std::fs::read(p).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == native_1440p::RETAIL_BUILD));
+    match stock {
+        Some(stock) => format!(
+            "{} is not the unchanged retail executable: it was changed in place (for example by an FPS patch). The unchanged one is {}: copy it back over the changed one, or choose the 1080p class or DLSS off. (For more than 30 fps use the launcher's frame-rate setting.)",
+            exe.display(),
+            stock.display()
+        ),
+        None => format!(
+            "{} is not the unchanged retail executable of version 1.0.2.1 (another build, or changed in place, for example by an FPS patch). 1440p output and DLSS need the unchanged file: restore it, or choose the 1080p class or DLSS off.",
+            exe.display()
+        ),
+    }
+}
+
 fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     if !given.is_dir() {
         anyhow::ensure!(given.exists(), "{} does not exist: give the title's executable, or the folder it is in", given.display());
@@ -128,7 +163,8 @@ pub fn run(
         if upscaler.is_some() && render_1080p {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())?;
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
+            .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {

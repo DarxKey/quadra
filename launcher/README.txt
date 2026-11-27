@@ -7,8 +7,10 @@ No game files are included, and none will be: bring your own copy.
 What you need
 -------------
 - Your own copy of the title (its folder with the .exe).
-- Windows 10 or 11, 64-bit, a DirectX 12 graphics card with current drivers.
-- 32 GB of RAM (the tested run has 20 GB in use), an SSD for the title's files.
+- Windows 11, 64-bit (Windows 10's Direct3D 12 lacks Shader Model 6.6; the
+  program says so and stops), a DirectX 12 graphics card with current drivers.
+- 32 GB of RAM (the tested run has 27 GB committed: keep the page file on), an
+  SSD for the title's files.
 - 12 GB of video memory for the Series X profile at 1440p. Less: choose the
   Series S profile ("1080p class").
 - Only for DLSS: NVIDIA's Streamline SDK, downloaded by you from NVIDIA
@@ -35,8 +37,18 @@ Start
      play (short hitches). They are remembered; the next start compiles them
      ahead.
 5. While playing, F1 opens the settings. Each one says whether it takes
-   effect "at once" or "after restart". "Restart the game" and "Quit the game"
-   are there too.
+   effect "at once" or "after restart". "Controls", "Restart the game" and
+   "Quit the game" are there too.
+
+Controls
+--------
+A gamepad works. For keyboard and mouse, "Controls" in the launcher or the F1
+menu gives every pad function two keys or mouse buttons and sets mouse look
+(on/off, sensitivity, invert). Changes apply at once. Defaults: WASD move,
+mouse or IJKL look, Enter or Space = A, Backspace = B, X = X, Y = Y,
+Esc = Menu, Tab = View, Q/E = bumpers, right/left mouse button or Z/C =
+left/right trigger, F or Shift = left stick press, H or middle button = right
+stick press, arrow keys = d-pad.
 
 Settings
 --------
@@ -44,7 +56,7 @@ Resolution       1080p class = Series S profile (lightest, no DLSS);
                  1440p or 4K = Series X profile.
 DLSS             Off / DLAA / Quality / Balanced / Performance. NVIDIA only,
                  needs the Streamline folder.
-Frame Generation RTX 40 or later, with DLSS.
+Frame Generation RTX 40 or later, with DLSS. Experimental.
 Display          Fullscreen (borderless) / borderless window / window.
 VRAM limit       The most video memory the layer plans with. Auto = what
                  Windows reports for your card.
@@ -59,5 +71,6 @@ Settings   %LOCALAPPDATA%\foxhound\launcher.ini
 Logs       %LOCALAPPDATA%\foxhound\logs   (attach the newest to a bug report)
 Caches     %LOCALAPPDATA%\victory\cache   (shaders and pipelines; safe to delete)
 Saves      %LOCALAPPDATA%\victory\data
+Controls   %LOCALAPPDATA%\foxhound\controls.txt
 
 Known problems are listed in the release notes and the repository's README.

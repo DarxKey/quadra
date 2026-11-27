@@ -80,18 +80,18 @@ copy's folder or .exe>` (see *Run*).
 
 Tested on one PC: Windows 11, Ryzen 7 7800X3D, 32 GB RAM, **RTX 4070 SUPER 12 GB**, NVMe SSD; the Xbox Series
 build **v1.0.2.1** of the title, Series X profile, 2560x1440 output, DLSS Quality, no Frame Generation. The
-numbers are one scripted run each from the menu to the first boat ride (6 minutes), the window's frame time
-read once a second, with every pipeline compiled before the run (a second start, not a first).
+numbers are one scripted run through the launcher from the menu through the first boat ride and 20 minutes of
+driving (26 minutes in all), the window's frame time read once a second, with every pipeline compiled before
+the run (a second start, not a first). 30 fps (33.3 ms) is the title's own limit.
 
-| | Measured (2026-11-27) |
+| | Measured (2026-11-28) |
 |---|---|
-| First boat ride, standing | 33.3 ms, 30 fps (the title's own limit) |
-| First boat ride, 60 s of driving | median 34.1 ms, mean 38.4 ms; 18 of 61 seconds at 40 ms or more, the worst 57 ms |
-| Opening cutscenes | median 33.5 ms, mean 36.9 ms; 42 of 256 seconds at 40 ms or more |
-| First 40 s of the opening | mean 48 ms (before this release: 171 ms, objects missing, on every start) |
-| Start of a scene | 20 to 40 s at 40-55 ms while it streams in (the first one: 42 ms mean over 40 s) |
-| Heavier scenes past the boat ride | one played session: four minutes at 16 to 21 fps with 8,000 draws a frame |
-| Memory | 19 GB of RAM in use (28 GB committed: keep the page file on), 11.9 GB of VRAM in use on the 12 GB card |
+| 20 minutes of driving | median 33.3 ms, mean 34.4 ms; 97 of 1,175 seconds at 40 ms or more, the worst 50 ms (before this release, minutes 18 to 24: 47 to 51 ms) |
+| Opening cutscenes | median 33.4 ms, mean 36.4 ms; 47 of 256 seconds at 40 ms or more |
+| First 40 s of the opening | mean 36.8 ms (pre.1: 171 ms, objects missing, on every start) |
+| Start of a scene | its first seconds at 40-55 ms while it streams in; the first scene's first second up to 0.4 s a frame |
+| Heavier scenes past the boat ride | one played session: four minutes at 16 to 21 fps with 8,000 draws a frame (before this release) |
+| Memory | flat for 25 minutes: 27 GB committed (keep the page file on), 14 to 21 GB of RAM in use, 11.7 GB of VRAM on the 12 GB card. Before this release: 25 GB growing to 34 GB in 20 minutes |
 
 DLSS mode against cutscene frame time (same run, before the last fix; gameplay is 33.3 ms in all three):
 
@@ -119,9 +119,10 @@ What is known to be wrong:
   loading screen (16 minutes for 88,604 pipelines here; "Skip" starts the game without waiting).
 - **Start of a new game:** the picture stands still for 1 to 2 s at the first 3D picture (4 s before this
   release), a few frames of another scene show after it, and the first shot is too dark for about 4 s.
-- **Reported, not reproduced here:** an all-white picture with only the HUD at 10 fps; lag and stuttering sound
-  after long play ("looks like a memory leak"); objects that show or vanish for an instant; pixelated faces in
-  some cutscenes; black patches on water around floating objects (first public build).
+- **Reported, not reproduced here:** an all-white picture with only the HUD at 10 fps, and a bright white glare
+  at night (both may have been the memory leak fixed below; tell us if they still show); objects that show or
+  vanish for an instant; pixelated faces in some cutscenes; black patches on water around floating objects
+  (first public build).
 - **Left out:** the heat-haze / in-scattering pass (it smears blocks of pixels, also on water) and the decal
   heap's defragmentation (5.6 ms of GPU a frame). `VICTORY_LEAVE_OUT` names them.
 - **Frame rate:** see above. The launcher's 40 and 60 fps settings tell the title to run faster; the layer does
@@ -134,6 +135,10 @@ What is known to be wrong:
 
 Fixed since the first public build:
 
+- **Memory leak in long play** (reports: 5 fps after 10 minutes, lag and stuttering sound): the title leaves
+  leftover bytes in unused fields of the views it places in memory, so the layer took most of them for new ones
+  and kept them all: about 3 GB more every 20 minutes, frame time past 45 ms. The unused fields are cleared now;
+  in a 25-minute run memory stays flat and the frame time stays at 33 to 34 ms.
 - **Squares of clear sky in clouds** for a second or two after a cut: the cloud pass's sort of its tiles lost
   about one tile in eleven (a group-wide wait stood in loops that each wave of the card takes on its own).
 - **Violet vegetation**: distant trees and shore plants were tinted violet (whole canopies in some reports). The
@@ -145,6 +150,12 @@ Fixed since the first public build:
   64-lane compute programs are run on NVIDIA's 32-lane waves).
 - Bright sky-coloured reflections in the opening's dark rooms, also on glass and spectacles.
 - Shader stutter after "building the shaders": the launcher prepares them itself, with the run's own switches.
+- **Magenta or violet casts** on surfaces lit mostly by the screen probes (papers on a wall, irises): the probes' ray activation pass was left out, so the probes kept stale values. It runs
+  now (`VICTORY_ACTIVATE_RAYS`); found and measured by a tester (issue #2).
+- **A crash a few seconds after start on Windows 10** (RTX 2080 Ti, RTX 2070 reports) is now a plain message
+  (see "What you need").
+- **"The title ended before its window appeared (code 1)"** with a changed executable (an FPS patch): the
+  launcher now shows why, and names the unchanged copy beside it (`.bak`) when there is one (issue #6).
 - **Slow scene starts on every run** (3 to 9 fps for the first 30 s of the opening, objects missing), also after
   the loading screen had compiled everything: the driver stores a compiled pipeline under the order in which the
   process made its static samplers, and that order differed from run to run, so the driver compiled the same
@@ -207,6 +218,14 @@ are not signed, so Windows SmartScreen warns once. Neither goes online. They rea
 write caches, logs and saves under `%LOCALAPPDATA%\victory` and settings and logs under
 `%LOCALAPPDATA%\foxhound`; the launcher also makes one desktop shortcut. Nothing else.
 
+**"My antivirus flags Foxhound.exe."** The launcher of 0.2.0-pre.2 was flagged by 3 of 68 engines on
+VirusTotal (Symantec ML.Attribute.HighConfidence, Bkav and SecureAge: machine-learning and generic verdicts). It
+did things malware also does: it read F1 and F2 while another program was in front, forced its menu to the front,
+changed another program's window, made the desktop shortcut through the Windows Script Host and ended processes
+with `taskkill`. Since 0.2.0-pre.3 the game's own window handles F1, F2 and its display mode, and the launcher does
+none of those things. Neither program is signed (a code-signing certificate costs money every year). The release
+lists the SHA-256 of every file, and the source builds both programs with one script, so you can compare.
+
 **"Error: reading ...: Access is denied. (os error 5)".** `victory run` was given a folder where it wanted the
 title's `.exe` (Windows answers a read of a folder that way). Since 2026-11-27 a folder is accepted and the
 executable in it is used; the launcher asks for the folder only.
@@ -222,7 +241,8 @@ linked, and requests for them are closed without an answer.
 
 ## What you need
 
-- Windows 10 or 11 (x64), a CPU with AVX2, 32 GB of RAM or more, an SSD.
+- **Windows 11** (x64), a CPU with AVX2, 32 GB of RAM or more, an SSD. Windows 10's own Direct3D 12 lacks the
+  Shader Model 6.6 descriptor heaps that every translated shader uses: there the program says so and stops.
 - An NVIDIA GeForce RTX GPU with a recent driver for DLSS (RTX 40 or later for Frame Generation, with
   hardware-accelerated GPU scheduling on). Any Direct3D 12 GPU with shader model 6.6 and mesh shaders runs the
   layer without DLSS.
@@ -329,6 +349,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_LDS_BOUNDS` | on (in the code) | compute programs' reads outside their shared memory give 0 and writes are dropped, as on the console (`0`: as before) |
 | `VICTORY_RAW_VIEW_CLAMP` | on (in the code) | raw buffer views stay inside their buffer (from fxceless/victory-fork) |
 | `VICTORY_LDS_LOOP_ATOMICS` | on (in the code) | shared-memory atomics in loops do not wait for the whole thread group (`0`: they do, as before): the cloud tiles' sort keeps all its tiles |
+| `VICTORY_ACTIVATE_RAYS` | on (in the code) | the screen probes' ray activation pass runs (`0`: left out, as before: magenta and violet casts) |
 | `VICTORY_SAMPLER_ORDER` | on (in the code) | static samplers are given to the driver in one fixed order in every process (list in the cache folder), so its shader cache finds the title's pipelines again (`0`: in the order each run makes them, as before) |
 | `VICTORY_WIDE_THREADS` | three eighths of the logical processors, 2 to 8 | the threads that copy changed title buffers for a submission (it was a quarter, 2 to 6) |
 | `VICTORY_HELPER_PRIORITY` | `1` | the layer's threads that a frame waits for run above normal priority (`0`: normal) |
@@ -379,6 +400,19 @@ before it is in the projects named here, whose authors wrote most of this code.
   layer; no code of it is here.
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time from a folder you supply.
 - Much of this fork's code was written with [Claude Code](https://claude.com/claude-code).
+
+## What is and is not here
+
+- **No part of the title is in this repository or its releases**: no files, code, shaders, textures, audio,
+  screenshots or footage, and no links to any of them. The places the image patches change are checked against
+  the length and BLAKE3 hash of the stock bytes, not against copies of them; shader identifiers in the code are
+  hashes and short names the layer looks for in your copy at run time.
+- foxhound is a compatibility layer: it reads the files of **your own, legally obtained copy**, translates its
+  graphics commands and shaders on your PC while it runs, and keeps the translations in a cache folder on your PC.
+  Nothing it makes from your copy is uploaded or shared, and the title's own crash uploads are blocked.
+- Requests for game files, or posts that link to them, are deleted.
+- foxhound is not affiliated with or endorsed by the title's developer or publisher, Microsoft or NVIDIA. Names
+  and trademarks belong to their owners.
 
 ## License
 
