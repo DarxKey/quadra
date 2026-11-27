@@ -1646,10 +1646,18 @@ pub(crate) extern "system" fn create_placed_uav(
 /// the water, then made 5.6 million table entries that nothing lets go
 /// (3.3 GB), and the frame time doubled; the reported slow-down, white
 /// picture and stuttering sound after long play. Those bytes are cleared.
-/// A buffer view's first element is folded into its address and its
-/// buffer's width made the view's own length (the bytes it reads), so
-/// views of one ring of buffers at many offsets are one shape.
+/// With `VICTORY_PLACED_FOLD=1` a buffer view's first element is folded
+/// into its address and its buffer's width made the view's own length (the
+/// bytes it reads), so views of one ring of buffers at many offsets are one
+/// shape.
 /// `VICTORY_PLACED_NORMAL=0`: kept as the title gave them, as before.
+/// `VICTORY_PLACED_FOLD=1`: [`normal_placed`] also folds a buffer view's
+/// first element into its address (off; on in tests, which check the fold).
+fn placed_fold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || std::env::var_os("VICTORY_PLACED_FOLD").is_some_and(|v| v == "1"))
+}
+
 fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0")) {
@@ -1691,8 +1699,13 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
     for w in &mut desc[(start + used).min(10)..10] {
         *w = 0;
     }
-    // A buffer view of a buffer: its first element into its address.
-    if resource[0] == 1 && desc[1] == 1 {
+    // A buffer view of a buffer: its first element into its address
+    // (`VICTORY_PLACED_FOLD=1`; off, as trustno1-coder/VIctory-NVIDIA has it
+    // since 64d4931: with it on, characters' clothing and caps changed to
+    // other variants of theirs for single frames, views the title keeps
+    // apart being taken for one. The clearing above keeps the shapes from
+    // leaking.)
+    if resource[0] == 1 && desc[1] == 1 && placed_fold() {
         let (count, stride, flags) = if unordered { (desc[4], desc[5], desc[8]) } else { (desc[6], desc[7], desc[8]) };
         // (Raw: a flag of 1 in both kinds of view.)
         let element = if stride > 0 {
