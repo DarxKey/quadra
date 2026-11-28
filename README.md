@@ -1,3 +1,48 @@
+# quadra
+
+quadra is a personal working fork of [foxhound](https://github.com/readmet3xt-lab/foxhound), itself a fork of
+[VIctory](https://github.com/Marvisak/VIctory). It carries foxhound's layer together with the work of
+[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) and some of the pull requests
+open there, and on top of them a series of small changes of our own, each measured alone, aimed at frame time on
+a fast NVIDIA card.
+
+> Like its parents, **this repository contains no game files, code or assets**. There is also no ready-made
+> program of quadra: it is built from source (see *Build* below). The download named in the quick start below is
+> foxhound's own release, not quadra.
+
+**Branches.** `main` is the build in daily use. `quadra2`, `quadra3`, ... are the numbered steps that led to it,
+each a descendant of the one before; the highest number may be work in progress, newer than `main`. A commit that
+takes code from elsewhere says in its message where from: the project and its commit or pull request.
+
+**What quadra adds** to foxhound and VIctory-NVIDIA. Most of it sits behind a `VICTORY_*` environment switch, and
+the commit that adds a switch says what it does and its default:
+
+- *The submitting thread and the cores*: one fast core kept for the submitting thread (`VICTORY_SUBMIT_CORE`),
+  the title's threads on the fast cores first (`VICTORY_TITLE_AFFINITY`), refreshes handed to the kept threads
+  several at a time (`VICTORY_WIDE_CHUNK`, `VICTORY_WIDE_THREADS`), helpers waited for awake
+  (`VICTORY_WAIT_SPIN`, `VICTORY_PASSES_HOT`), a submission's asking begun beside its first steps
+  (`VICTORY_ASK_FIRST`).
+- *Copies from the title's memory*: refreshed pages compared with the AVX2 routine, fewer allocations on the way
+  (trustno1 PR #498), the interval of the hash of guarded textures (`VICTORY_TEXTURE_HASH_EVERY`), a cap on a
+  frame's texture pass (`VICTORY_TEXSPK_PASS_MS`).
+- *Draws and pipelines*: bake draws of written-down lists translated at the title's call (`VICTORY_THIN_BAKE`),
+  targets and depth that do not ask for their state at every draw, the pipeline library not saved again
+  mid-burst, the render targets' room sized by the peak they have held, a larger budget for indirect lists.
+- *Presentation*: frames shown as soon as presented where DXGI allows tearing (`VICTORY_SWAP_BUFFERS`).
+- *Diagnostics*: how much of what a refresh copies really differs (`VICTORY_COPY_DENSITY`), the view heap sizes
+  the host accepts (`VICTORY_VIEWS_PROBE`), a sampling profiler that stops at the title's code, and more of the
+  kind.
+
+**Where it is measured.** On one PC only: Core i9-13900K, RTX 4090, 2560x1440 with DLSS Quality, frame
+generation off. Nothing here has been tried on AMD or Intel cards.
+
+GPL-3.0-or-later, as VIctory and foxhound; see [LICENSE](LICENSE) and *Credits* below.
+
+Everything below this line is foxhound's README, kept as it is. What it says of foxhound holds for quadra too,
+except for the releases.
+
+---
+
 # foxhound
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
