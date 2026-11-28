@@ -2479,10 +2479,9 @@ fn update_gpu_ro_bounds(all: &[(u64, u64)]) {
 /// full ranges declared so the compare pass can verify zero GPU writes hit
 /// them). On by default.
 pub(crate) fn gpu_ro_skip() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !gpu_ro_check() && std::env::var_os("VICTORY_GPU_RO_SKIP").is_none_or(|v| v != "0")
-    })
+    // (`VICTORY_AB` can flip it while the title runs: it is asked at each
+    // declaration of what a list's shaders write.)
+    !gpu_ro_check() && crate::toggled!("VICTORY_GPU_RO_SKIP")
 }
 
 /// Verification mode (`VICTORY_GPU_RO_CHECK=1`, off by default): keeps full
