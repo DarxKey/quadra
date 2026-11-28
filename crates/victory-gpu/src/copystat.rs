@@ -214,6 +214,37 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
 /// their microseconds, and the longest one's.
 static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
 
+/// With `VICTORY_GPU_TIMING`: the commands' time on the card by what they
+/// are and what the noted command before them in their list was (compute,
+/// graphics, or neither: a copy, a texture): how many, and their
+/// microseconds. A card that takes long to go from drawing to computing and
+/// back shows it here: the same commands cost more behind one of the other
+/// kind than behind one of their own.
+static COMMANDS_BY_TURN: Mutex<Option<HashMap<(&'static str, &'static str), (u64, u64)>>> = Mutex::new(None);
+
+/// What a noted command is, by its pipeline: `[compute ...]`, another
+/// pipeline, or none.
+fn command_class(op: &str) -> &'static str {
+    let head = op.split(" | ").next().unwrap_or(op);
+    if head.contains("[compute") {
+        "compute"
+    } else if head.contains('[') {
+        "graphics"
+    } else {
+        "other"
+    }
+}
+
+/// A command took `ms` on the card (timing run) behind `before` in its list
+/// (`None`: the list's first).
+pub(crate) fn command_followed(before: Option<&str>, op: &str, ms: f64) {
+    let key = (before.map_or("first", command_class), command_class(op));
+    let mut by = COMMANDS_BY_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let e = by.get_or_insert_with(HashMap::new).entry(key).or_insert((0, 0));
+    e.0 += 1;
+    e.1 += (ms * 1e6) as u64;
+}
+
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
@@ -1358,6 +1389,23 @@ pub(crate) fn log(frames: f64) {
             all as f64 / 1e3 / frames,
             text.join(", ")
         );
+    }
+    let turns = COMMANDS_BY_TURN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut turns: Vec<_> = turns.into_iter().flatten().collect();
+    turns.sort_by_key(|&(_, (_, ns))| std::cmp::Reverse(ns));
+    if !turns.is_empty() {
+        let text: Vec<String> = turns
+            .iter()
+            .map(|((before, kind), (n, ns))| {
+                format!(
+                    "{kind} behind {before} {:.2} ms in {:.0} ({:.2} us each)",
+                    *ns as f64 / 1e6 / frames,
+                    *n as f64 / frames,
+                    *ns as f64 / 1e3 / (*n).max(1) as f64
+                )
+            })
+            .collect();
+        tracing::info!("  the card's time by command and the one before it in its list (timing run), per frame: {}", text.join(", "));
     }
     for (what, (n, us, longest)) in by.into_iter().take(40) {
         tracing::info!(

@@ -213,10 +213,104 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
-const BETWEEN: u64 = 4 << 20;
+/// `VICTORY_CARD_STEPS_MB=<megabytes>`, 1 to 64; 12 without it.
+///
+/// It was 4 MB, with [`most`] at 12,288 steps: enough for the opening (7,500
+/// fills a frame). In the open world a submission has more (13,334 fills a
+/// frame, 5.6 MB, standing in a street; session of 2026-11-28 00:15, RTX
+/// 4090), and each one over the limit was refused whole and waited until the
+/// flights had landed: "too many steps depend on it" 0.9 to 1.0 times a
+/// frame at 11,000 to 12,000 draws, the submitting thread standing 19 ms of
+/// an 80 ms frame.
+fn between() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = std::env::var("VICTORY_CARD_STEPS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(12);
+        mb.clamp(1, 64) << 20
+    })
+}
 
-/// The most steps of a submission done this way.
-const MOST: usize = 12288;
+/// The most steps of a submission done this way (`VICTORY_CARD_STEPS_MOST`,
+/// 1 or more; 49,152 without it, 12,288 before: see [`between`]).
+fn most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_CARD_STEPS_MOST").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(49152).max(1)
+    })
+}
+
+/// Whether places read that follow one another in a host copy are read into
+/// the buffer between in one copy ([`stretches`]; `VICTORY_CARD_STEPS_RUNS=0`:
+/// a copy for each place, as before).
+///
+/// The fills of a submission read the title's ring of constants, one place
+/// behind the other, eight to a page: 2,800 copies of some 420 bytes a frame
+/// at a quiet place of the open world and 13,334 in a street, each a command
+/// of its own for the card and a call of ours.
+fn runs_joined() -> bool {
+    // (`VICTORY_AB` can flip it while the title runs.)
+    crate::toggled!("VICTORY_CARD_STEPS_RUNS")
+}
+
+/// A stretch of a host copy read into the buffer between in one copy: the
+/// places in it lie as far behind its start there as they do in title memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stretch {
+    level: u32,
+    /// The host copy, by address.
+    holder: usize,
+    /// Title addresses.
+    from: usize,
+    to: usize,
+    /// Where it begins in the buffer between.
+    at: u64,
+}
+
+/// The most bytes between two places read in one stretch: they are read
+/// with them, and nothing looks at them.
+const GAP: usize = 4096;
+
+/// A place read: host copy by address, title address, bytes, level.
+type Place = (usize, usize, usize, u32);
+
+/// Where `places` lie in the buffer between, the stretches that read them
+/// there in the buffer's order, and the bytes of it used. With `join`,
+/// places of one level and one host copy that follow one another by [`GAP`]
+/// bytes at most are one stretch; a place always begins on 256 bytes of the
+/// buffer (a constant buffer view's place), so one that is not whole 256s
+/// behind its stretch's start begins a stretch of its own.
+fn stretches(places: &[Place], join: bool) -> (HashMap<Place, u64>, Vec<Stretch>, u64) {
+    let mut order: Vec<Place> = places.to_vec();
+    if join {
+        order.sort_unstable_by_key(|&(holder, src, len, level)| (level, holder, src, len));
+        order.dedup();
+    }
+    let mut found: Vec<Stretch> = Vec::new();
+    let mut of: Vec<usize> = Vec::with_capacity(order.len());
+    for &(holder, src, len, level) in &order {
+        match found.last_mut() {
+            Some(s)
+                if join
+                    && s.level == level
+                    && s.holder == holder
+                    && src >= s.from
+                    && src <= s.to.saturating_add(GAP)
+                    && (src - s.from) % 256 == 0 =>
+            {
+                s.to = s.to.max(src + len);
+            }
+            _ => found.push(Stretch { level, holder, from: src, to: src + len, at: 0 }),
+        }
+        of.push(found.len() - 1);
+    }
+    let mut end = 0u64;
+    for s in &mut found {
+        s.at = end;
+        end = (end + (s.to - s.from) as u64).next_multiple_of(256);
+    }
+    let at = order.iter().zip(of).map(|(&place, i)| (place, found[i].at + (place.1 - found[i].from) as u64)).collect();
+    (at, found, end)
+}
 
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
@@ -397,7 +491,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken.iter().filter(|t| **t).count() > most() {
             return Err("too many steps depend on it");
         }
         for (i, d) in does.iter().enumerate() {
@@ -702,7 +796,7 @@ fn record(
     }
 }
 
-/// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
+/// The list in front of a submission's, and its buffer ([`between`] bytes).
 struct Own {
     list: HostList,
     between: ID3D12Resource,
@@ -717,9 +811,11 @@ unsafe impl Send for Own {}
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
 /// Since the last frame-rate line: fills and copies done on the card, their
-/// bytes, submissions that waited instead, refused by a check, and fills that read where a
-/// copy at its place ahead of them takes its bytes from ([`read_behind_placed`]).
-static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// bytes, submissions that waited instead, refused by a check, fills that read where a
+/// copy at its place ahead of them takes its bytes from ([`read_behind_placed`]), the
+/// places read, the copies into the buffer between that read them ([`stretches`]) and
+/// those copies' bytes.
+static DONE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
@@ -815,14 +911,20 @@ impl Host {
             all
         };
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
-        // The places read (host copy, address, bytes, level): where in the
-        // buffer between their bytes are.
-        let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
+        // The places read (host copy, address, bytes, level), each once, and
+        // the host copies by address: where in the buffer between their
+        // bytes are is laid out behind the loop ([`stretches`]).
+        let mut places: HashMap<Place, ()> = HashMap::default();
+        let mut read: Vec<Place> = Vec::new();
+        let mut holders: HashMap<usize, Arc<Shadow>> = HashMap::default();
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
-        let mut end = 0u64;
+        // (Before the layout: the bytes of the places, each on 256. The
+        // layout takes fewer where places overlap and more where it reads
+        // what lies between two; what it takes is looked at behind the loop.)
+        let mut asked = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -842,21 +944,18 @@ impl Host {
                 }
             };
             let place = (Arc::as_ptr(&from) as usize, src, len, level);
-            let at = match places.get(&place) {
-                Some(&at) => at,
-                None => {
-                    if end + len as u64 > BETWEEN {
-                        return Err("too much at once");
-                    }
-                    if !mapped(src, src + len, &mut room) {
-                        return Err("not all of what it reads is mapped");
-                    }
-                    let at = end;
-                    end = (end + len as u64).next_multiple_of(256);
-                    places.insert(place, at);
-                    at
+            if !places.contains_key(&place) {
+                asked = (asked + len as u64).next_multiple_of(256);
+                if asked > 4 * between() {
+                    return Err("too much at once");
                 }
-            };
+                if !mapped(src, src + len, &mut room) {
+                    return Err("not all of what it reads is mapped");
+                }
+                places.insert(place, ());
+                read.push(place);
+                holders.entry(place.0).or_insert_with(|| from.clone());
+            }
             let to = match does[i] {
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
@@ -886,10 +985,18 @@ impl Host {
             ops.push(Op {
                 from: (from, src),
                 len,
-                at,
+                at: 0,
                 level,
                 to,
             });
+        }
+        let (at, found, end) = stretches(&read, runs_joined());
+        if end > between() {
+            return Err("too much at once");
+        }
+        for op in &mut ops {
+            let place = (Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, op.level);
+            op.at = *at.get(&place).ok_or("a place read was not laid out")?;
         }
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
@@ -924,15 +1031,17 @@ impl Host {
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
         for level in 0..=levels {
+            // (Each place once, those that follow one another together.)
             let mut reads = Vec::new();
+            for s in found.iter().filter(|s| s.level == level) {
+                let Some(from) = holders.get(&s.holder) else {
+                    continue;
+                };
+                reads.push((&from.buffer, from.offset(s.from as u64), s.at, (s.to - s.from) as u64));
+            }
             let mut writes = Vec::new();
             for op in ops.iter().filter(|op| op.level == level) {
                 let len = op.len as u64;
-                let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
-                // (Each place once.)
-                if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
-                    reads.push(read);
-                }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
                     To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
@@ -963,6 +1072,9 @@ impl Host {
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        DONE[5].fetch_add(read.len() as u64, Ordering::Relaxed);
+        DONE[6].fetch_add(found.len() as u64, Ordering::Relaxed);
+        DONE[7].fetch_add(found.iter().map(|s| (s.to - s.from) as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
@@ -980,7 +1092,7 @@ impl Host {
             own.list.reset();
             return Some(own);
         }
-        let between = self.uav_buffer(BETWEEN)?;
+        let between = self.uav_buffer(between())?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
         Some(Own { list, between })
@@ -1033,13 +1145,21 @@ pub(super) fn log(frames: f64) {
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited; {:.2} fills read where a copy at its place takes its bytes \n         from (VICTORY_PLACED_READS)",
+         copies, {:.1} KB; {:.2} submissions refused and waited; {:.2} fills read where a copy at its place takes its bytes \
+         from (VICTORY_PLACED_READS); {:.0} places read in {:.0} copies of {:.1} KB (VICTORY_CARD_STEPS_RUNS={}), at most {} steps \
+         and {} MB a submission",
         stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
         d[4],
+        d[5],
+        d[6],
+        d[7] / 1024.0,
+        u8::from(runs_joined()),
+        most(),
+        between() >> 20,
     );
     #[cfg(feature = "diagnostics")]
     {
@@ -1496,5 +1616,62 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+
+    /// Places that follow one another in a host copy are read in one copy,
+    /// each as far behind its start as in title memory and on 256 bytes of
+    /// the buffer; another host copy, another level, a place far away or one
+    /// not whole 256s behind begin a copy of their own.
+    #[test]
+    fn places_that_follow_one_another_are_read_together() {
+        let ring = 0x34e1_0000usize;
+        let places: Vec<Place> = vec![
+            // Out of order, and one of them twice.
+            (1, ring + 512, 424, 0),
+            (1, ring, 480, 0),
+            (1, ring + 512, 424, 0),
+            // The same bytes, shorter.
+            (1, ring + 512, 64, 0),
+            // Behind a gap of less than GAP.
+            (1, ring + 512 + 4096, 480, 0),
+            // Far away.
+            (1, ring + 0x10_0000, 480, 0),
+            // Not whole 256s behind the stretch's start.
+            (1, ring + 0x10_0000 + 500, 16, 0),
+            // Another host copy at the address that would follow.
+            (2, ring + 1024, 480, 0),
+            // Another level.
+            (1, ring + 1024, 480, 1),
+        ];
+        let (at, found, end) = stretches(&places, true);
+        assert_eq!(
+            found,
+            [
+                Stretch { level: 0, holder: 1, from: ring, to: ring + 512 + 4096 + 480, at: 0 },
+                Stretch { level: 0, holder: 1, from: ring + 0x10_0000, to: ring + 0x10_0000 + 480, at: 5120 },
+                Stretch { level: 0, holder: 1, from: ring + 0x10_0000 + 500, to: ring + 0x10_0000 + 516, at: 5632 },
+                Stretch { level: 0, holder: 2, from: ring + 1024, to: ring + 1024 + 480, at: 5888 },
+                Stretch { level: 1, holder: 1, from: ring + 1024, to: ring + 1024 + 480, at: 6400 },
+            ]
+        );
+        assert_eq!(end, 6912);
+        assert_eq!(at[&(1, ring, 480, 0)], 0);
+        assert_eq!(at[&(1, ring + 512, 424, 0)], 512);
+        assert_eq!(at[&(1, ring + 512, 64, 0)], 512);
+        assert_eq!(at[&(1, ring + 512 + 4096, 480, 0)], 512 + 4096);
+        assert_eq!(at[&(1, ring + 0x10_0000 + 500, 16, 0)], 5632);
+        assert_eq!(at[&(1, ring + 1024, 480, 1)], 6400);
+        assert!(at.values().all(|at| at % 256 == 0));
+        // Every place lies in its stretch, and the last view of a stretch,
+        // rounded up to 256 bytes, in the buffer used.
+        for (&(holder, src, len, level), &at) in &at {
+            let s = found.iter().find(|s| s.level == level && s.holder == holder && s.from <= src && src + len <= s.to).unwrap();
+            assert_eq!(at - s.at, (src - s.from) as u64);
+            assert!(at + (len as u64).next_multiple_of(256) <= end);
+        }
+        // Without joining: a copy for each place, as they come.
+        let (at, found, end) = stretches(&places[..2], false);
+        assert_eq!(found.len(), 2);
+        assert_eq!((at[&(1, ring + 512, 424, 0)], at[&(1, ring, 480, 0)], end), (0, 512, 1024));
     }
 }

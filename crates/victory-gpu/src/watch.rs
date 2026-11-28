@@ -1883,6 +1883,50 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 
+/// How long a thread that finds the guards' lock taken looks for it awake
+/// before it sleeps for it, in microseconds (`VICTORY_GUARDS_SPIN_US`, 300
+/// without it, 5,000 at most), if it does at all (`VICTORY_GUARDS_SPIN=0`:
+/// asleep at once, as before; `VICTORY_AB` can flip it while the title runs).
+///
+/// The lock is held for a change of protection at a time, some 7
+/// microseconds, by the title's write faults (516 a frame) and by the
+/// refreshes guarding again on the submitting thread and its helpers (630 to
+/// 870 blocks a frame): 15 ms of a 50 ms frame in all. A thread that slept
+/// for it was woken 200 microseconds later on average, twenty times what the
+/// holder ahead of it needed: 642 waits and 132 ms of all threads' time a
+/// frame, 42 ms of them the title's threads' in faults and 5.4 ms the
+/// submitting thread's own, which waits for its helpers' besides (profile
+/// D01 of 2026-11-28, 5,835 draws, i9-13900K).
+fn guards_spin() -> Option<std::time::Duration> {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_GUARDS_SPIN_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(300).min(5000)
+    });
+    (most > 0 && crate::toggled!("VICTORY_GUARDS_SPIN")).then(|| std::time::Duration::from_micros(most))
+}
+
+/// The guards' lock for a thread that found it taken: looked for awake
+/// first ([`guards_spin`]), then slept for.
+fn guards_contended() -> std::sync::MutexGuard<'static, Guards> {
+    if let Some(most) = guards_spin() {
+        let began = std::time::Instant::now();
+        loop {
+            for _ in 0..24 {
+                std::hint::spin_loop();
+            }
+            match GUARDS.try_lock() {
+                Ok(g) => return g,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if began.elapsed() >= most {
+                break;
+            }
+        }
+    }
+    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The guards' lock, with what faults opened without it settled first
 /// ([`settle`]).
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -1890,7 +1934,7 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => waited(3, guards_contended),
     };
     settle(&mut g);
     g
