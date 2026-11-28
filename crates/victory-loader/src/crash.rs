@@ -654,10 +654,41 @@ fn unwind(context: CONTEXT) -> Vec<u64> {
 #[repr(C, align(16))]
 pub(crate) struct Aligned16(pub(crate) CONTEXT);
 
+/// The bases of the title's images (0: none), for [`stop_at_title`].
+static TITLE_IMAGES: [std::sync::atomic::AtomicUsize; 16] = [const { std::sync::atomic::AtomicUsize::new(0) }; 16];
+/// [`stop_at_title`].
+static STOP_AT_TITLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A title image was mapped at `base`.
+pub(crate) fn title_image(base: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for slot in &TITLE_IMAGES {
+        if slot.compare_exchange(0, base, Relaxed, Relaxed).is_ok() || slot.load(Relaxed) == base {
+            return;
+        }
+    }
+}
+
+/// Whether [`unwind_into`] stops at the first frame in a title image: the sampling profiler's
+/// walks (`crate::profile`; `VICTORY_PROFILE_DEEP=1`: through them, as before). A thread
+/// suspended anywhere in the title's code has registers its unwind data does not describe
+/// there (a frame pointer not set up yet), and `RtlVirtualUnwind` read through one: an access
+/// violation in ntdll on the sampling thread, seconds after the profile began, twice in the
+/// prologue (2026-11-28). The frames of ours above the title's are what the profile is read
+/// for; a sample in the title's own code says so with its one frame.
+pub(crate) fn stop_at_title(stop: bool) {
+    STOP_AT_TITLE.store(stop, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn in_title(image: usize) -> bool {
+    image != 0 && TITLE_IMAGES.iter().any(|slot| slot.load(std::sync::atomic::Ordering::Relaxed) == image)
+}
+
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
 pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+    let shallow = STOP_AT_TITLE.load(std::sync::atomic::Ordering::Relaxed);
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
@@ -673,6 +704,9 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        if shallow && !entry.is_null() && in_title(image as usize) {
+            break;
+        }
         if entry.is_null() {
             // SAFETY: `rsp` is inside this thread's stack.
             context.Rip = unsafe { (rsp as *const u64).read() };

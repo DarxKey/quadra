@@ -90,6 +90,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         path = %loaded.path.display(),
         "image mapped"
     );
+    crate::crash::title_image(loaded.base());
     crate::threads::mapped(&loaded);
     Ok(loaded)
 }

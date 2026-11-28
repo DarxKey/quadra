@@ -66,6 +66,7 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
     };
     let start = Instant::now();
     let all: Vec<_> = list.split(';').filter_map(asked).collect();
+    crate::crash::stop_at_title(std::env::var_os("VICTORY_PROFILE_DEEP").is_none_or(|v| v != "1"));
     std::thread::spawn(move || {
         for one in all {
             profile(one, start, phase);
