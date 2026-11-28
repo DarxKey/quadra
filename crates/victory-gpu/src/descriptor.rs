@@ -421,19 +421,25 @@ impl Drop for SyncedHeaps {
 ///
 /// A host that caps view heaps at 1,000,000 views (NVIDIA) leaves
 /// [`host::DYNAMIC`] of them to the draws' tables, so the title's slots from
-/// 737,856 on have no host slot: a draw that reads one through a table says
-/// so (`title slot past the host heap`), a shader that picks one by an index
-/// it computes reads the null slot and nothing says it. Counted here: the
-/// records with a view's tag, those of them whose view is still the one
-/// recorded (object views; constant and placed ones hold theirs whole), by
-/// kind, and the highest slot that has one. The whole heap is read each
-/// time (40 MB at 1,245,184 slots): for a measure, not for play.
+/// 737,855 on have no host slot. A draw's table is made afresh in the dynamic
+/// slots wherever the title has it; a shader that picks a slot by an index it
+/// computes reads the host slot of that number: a dynamic slot (another
+/// draw's table) up to the null slot, the null slot from there on, and
+/// nothing says it. Counted here, by 65,536 slots: the records with a view's
+/// tag, and of them those that have held the same view for six lines or more
+/// (30 s: no table of a frame's draws), as textures of objects, placed
+/// textures and the rest (constant buffers, buffer views). The whole heap is
+/// read each time (40 MB at 1,245,184 slots): for a measure, not for play.
 #[cfg(windows)]
 pub(crate) fn views_past_line() {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_VIEWS_PAST").is_some_and(|v| v == "1")) {
         return;
     }
+    // The key last seen in each slot and for how many lines.
+    static SEEN: std::sync::Mutex<(Vec<u64>, Vec<u8>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+    const LASTING: u8 = 6;
+    const BUCKET: u32 = 1 << 16;
     let began = std::time::Instant::now();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, _, at) in heaps.iter() {
@@ -446,49 +452,72 @@ pub(crate) fn views_past_line() {
             continue;
         };
         let step = step as usize;
-        let mirrored = heap.desc.count.min(host.count());
-        // Below the mirrored count and past it: tagged, object views still
-        // current, constant, placed, and the highest slot with a record.
-        let mut seen = [[0u64; 5]; 2];
+        let count = heap.desc.count;
+        let mirrored = count.min(host.count());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.0.len() != count as usize {
+            seen.0 = vec![0; count as usize];
+            seen.1 = vec![0; count as usize];
+        }
+        let (keys, ages) = &mut *seen;
+        // Of each bucket: records, lasting ones, and of those textures of
+        // objects, placed textures, the rest.
+        let mut buckets = vec![[0u32; 5]; count.div_ceil(BUCKET) as usize];
+        // Below the mirrored count and past it: records, lasting textures.
+        let mut sides = [[0u64; 2]; 2];
         let mut page = vec![0u8; (64 << 10) / step * step];
         let mut index = 0u32;
-        while index < heap.desc.count {
-            let n = ((page.len() / step) as u32).min(heap.desc.count - index) as usize;
+        while index < count {
+            let n = ((page.len() / step) as u32).min(count - index) as usize;
             // (Zeros where the title has nothing mapped.)
             crate::host::read_there((start + u64::from(index) * step as u64) as *const u8, &mut page[..n * step]);
             for (k, record) in page[..n * step].chunks_exact(step).enumerate() {
                 let word = |w: usize| u32::from_le_bytes([record[4 * w], record[4 * w + 1], record[4 * w + 2], record[4 * w + 3]]);
-                if word(0) != VIEW_TAG {
+                let slot = (index as usize) + k;
+                let key = if word(0) == VIEW_TAG { u64::from(word(2)) << 32 | u64::from(word(1)) } else { 0 };
+                if key != keys[slot] {
+                    keys[slot] = key;
+                    ages[slot] = 0;
+                } else {
+                    ages[slot] = ages[slot].saturating_add(1);
+                }
+                if key == 0 {
                     continue;
                 }
-                let slot = index + k as u32;
-                let side = &mut seen[usize::from(slot >= mirrored)];
+                let bucket = &mut buckets[slot / BUCKET as usize];
+                let side = &mut sides[usize::from(slot as u32 >= mirrored)];
+                bucket[0] += 1;
                 side[0] += 1;
-                match word(2) >> KIND_SHIFT {
-                    0 => side[1] += u64::from(view_at(word(1), word(2)).is_some()),
-                    CONSTANT => side[2] += 1,
-                    PLACED => side[3] += 1,
-                    _ => {}
+                if ages[slot] < LASTING {
+                    continue;
                 }
-                side[4] = u64::from(slot);
+                bucket[1] += 1;
+                match word(2) >> KIND_SHIFT {
+                    0 => match view_at(word(1), word(2)) {
+                        Some(view) if !view.is_buffer() => {
+                            bucket[2] += 1;
+                            side[1] += 1;
+                        }
+                        _ => bucket[4] += 1,
+                    },
+                    PLACED => {
+                        bucket[3] += 1;
+                        side[1] += 1;
+                    }
+                    _ => bucket[4] += 1,
+                }
             }
             index += n as u32;
         }
-        let [below, past] = seen;
+        let by_bucket: Vec<String> =
+            buckets.iter().enumerate().map(|(b, c)| format!("{b}: {} {} {}+{}+{}", c[0], c[1], c[2], c[3], c[4])).collect();
         tracing::info!(
-            "the title's view heap of {} slots, {} of them mirrored by the host heap (VICTORY_VIEWS_PAST=1): in the mirrored              slots {} records ({} object views still current, {} constant, {} placed), the highest at slot {}; past them {}              records ({} object views still current, {} constant, {} placed), the highest at slot {}; read in {:.1} ms",
-            heap.desc.count,
-            mirrored,
-            below[0],
-            below[1],
-            below[2],
-            below[3],
-            below[4],
-            past[0],
-            past[1],
-            past[2],
-            past[3],
-            past[4],
+            "the title's view heap of {count} slots, {mirrored} of them mirrored by the host heap (VICTORY_VIEWS_PAST=1): in the              mirrored slots {} records, {} of them textures that lasted 30 s; past them {} records, {} of them textures that              lasted 30 s; by 65,536 slots (records, lasting, of those object textures + placed + the rest): {}; read in {:.1} ms",
+            sides[0][0],
+            sides[0][1],
+            sides[1][0],
+            sides[1][1],
+            by_bucket.join(", "),
             began.elapsed().as_secs_f64() * 1e3
         );
     }
