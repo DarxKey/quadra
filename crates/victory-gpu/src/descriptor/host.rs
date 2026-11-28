@@ -1907,6 +1907,14 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
+        // A measure (`VICTORY_VIEWS_PROBE=1`): which sizes between the
+        // portable limit and the uncapped one this host takes. The title's
+        // heap has 1,245,184 slots; with the dynamic ones, 1,507,328.
+        if std::env::var_os("VICTORY_VIEWS_PROBE").is_some_and(|v| v == "1") {
+            for count in [1_000_000u32, 1_000_001, 1 << 20, 1_245_185, 1_507_329, 1_750_000, 2_000_000, 1 << 21, 1 << 22] {
+                tracing::info!(count, fits = fits(count), "view heap probe: a shader-visible view heap of {count} views");
+            }
+        }
         let twins = raw_twins() && fits(2 * RAW_TWINS);
         if twins {
             victory_shader::emit::set_raw_views(RAW_TWINS);

@@ -2590,6 +2590,34 @@ pub(crate) fn send_stats() -> [u64; 4] {
     [0, 1, 2, 3].map(|i| SEND[i].swap(0, Ordering::Relaxed))
 }
 
+/// Diagnostics, a measure and not a way to play (`VICTORY_COPY_DENSITY=1`):
+/// how much of what a refresh copies ([`Shadow::copy`]) differs from what the
+/// copy held. The title's bytes are read once into a buffer, compared with
+/// the copy's and then stored, so what the copy holds is as without it.
+///
+/// Why: a written page of write-watched memory is copied by its 4 KiB parts
+/// (`VICTORY_PAGE_PARTS`), a written block of a view whole, 64 KiB (the
+/// guards know the block, not the part). This says what guarding by parts
+/// could save at most, and what sending only what changed could.
+#[cfg(feature = "diagnostics")]
+fn density_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_DENSITY").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame-rate line, for write-watched memory (0..4) and for
+/// views (4..8): bytes copied, bytes of the 4 KiB parts of them that held
+/// something else, bytes that differed, and bytes of the 64 KiB pages that
+/// held something else ([`density_on`]).
+#[cfg(feature = "diagnostics")]
+static DENSITY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// [`DENSITY`], taken; `None` unless asked for.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn density_stats() -> Option<[u64; 8]> {
+    density_on().then(|| std::array::from_fn(|i| DENSITY[i].swap(0, Ordering::Relaxed)))
+}
+
 /// Whether what shaders wrote goes into title memory run by run
 /// ([`put_changed`]; on by default, `VICTORY_EXACT_BACK=0` writes the whole
 /// stretch from the first changed byte to the last, as before).
@@ -4627,6 +4655,49 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        #[cfg(feature = "diagnostics")]
+        if density_on() && from < to {
+            const PART: usize = 4096;
+            thread_local! {
+                /// A page of title memory, as read.
+                static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let kind = if self.watched.load(Ordering::Relaxed) == GUARDED { 4 } else { 0 };
+            READ.with_borrow_mut(|read| {
+                read.resize(PAGE, 0);
+                let mut a = from;
+                while a < to {
+                    let n = (PAGE - a % PAGE).min(to - a);
+                    let read = &mut read[..n];
+                    crate::host::copy_mapped(read.as_mut_ptr(), a as *const u8, n, false);
+                    // SAFETY: inside the mapping, as below; the parts of a
+                    // refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(a - start), n) };
+                    let mut o = 0;
+                    let mut page_differs = false;
+                    while o < n {
+                        let m = (PART - (a + o) % PART).min(n - o);
+                        let (was, now) = (&held[o..o + m], &read[o..o + m]);
+                        if was != now {
+                            page_differs = true;
+                            DENSITY[kind + 1].fetch_add(m as u64, Ordering::Relaxed);
+                            let differ = was.iter().zip(now).filter(|(x, y)| x != y).count();
+                            DENSITY[kind + 2].fetch_add(differ as u64, Ordering::Relaxed);
+                        }
+                        o += m;
+                    }
+                    DENSITY[kind].fetch_add(n as u64, Ordering::Relaxed);
+                    if page_differs {
+                        DENSITY[kind + 3].fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    held.copy_from_slice(read);
+                    a += n;
+                }
+            });
+            self.changed(from - start, to - start);
+            self.card_changed(from - start, to - start);
+            return to - from;
+        }
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);

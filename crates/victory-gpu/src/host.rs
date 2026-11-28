@@ -8395,6 +8395,20 @@ fn split_line(frames: f64) {
         s[2] / 1048576.0,
         s[3],
     );
+    if let Some(d) = crate::shadow::density_stats() {
+        let d: Vec<f64> = d.iter().map(|&n| n as f64 / 1048576.0 / frames).collect();
+        tracing::info!(
+            "of what refreshes copied per frame (VICTORY_COPY_DENSITY=1): write-watched memory {:.1} MB, {:.1} MB of it in 4 KiB parts              that held something else, {:.2} MB of bytes that differed, {:.1} MB in 64 KiB pages that held something else; views {:.1} MB,              {:.1} MB in 4 KiB parts that held something else, {:.2} MB of bytes that differed, {:.1} MB in 64 KiB pages that held              something else",
+            d[0],
+            d[1],
+            d[2],
+            d[3],
+            d[4],
+            d[5],
+            d[6],
+            d[7],
+        );
+    }
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
          first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
