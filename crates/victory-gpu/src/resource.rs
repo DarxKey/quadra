@@ -1736,10 +1736,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 base = base_level(&r.desc, first);
             }
         }
+        MADE_IN_PC.set(false);
         let texture = match texture {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
+        if MADE_IN_PC.replace(false) {
+            IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
+        }
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
@@ -1848,12 +1852,52 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
+            let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+                < room_line(budget);
+            // The card's memory in use as the system counts it, with what
+            // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
+            // `=0` as before). The room above takes that free space for room,
+            // which it is only for a texture that fits a hole: in 20 minutes
+            // of play (2026-11-28, RTX 4070 SUPER, a budget of 11,013 MB)
+            // the process stood at 11,330 to 11,380 MB in use, 1.1 to 1.9 GB
+            // of it free in blocks, "room" all the while, and past its
+            // budget the system moves the card's memory into the PC's. With
+            // the switch there is no room either while what is in use is
+            // within 256 MB of the budget. On by default since 2026-11-29:
+            // foxhound #27 and #29 end in device hangs and "out of VRAM" with
+            // the card 99-100 % of its budget and "room" still said. On the
+            // bench (RTX 4070 SUPER, 12 GB) frame times stayed as they were.
+            if credited && used + REAL_MARGIN > budget {
+                let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
+                let on = crate::toggled!("VICTORY_ROOM_REAL");
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                        refused = on,
+                        "room for textures by what lies free in texture blocks alone: the card's memory in use is at its budget (VICTORY_ROOM_REAL, on unless =0, says no room then)"
+                    );
+                }
+                if on {
+                    return false;
+                }
+            }
+            credited
         }
         None => filled < WITHOUT_BUDGET,
     }
 }
+
+/// How near its budget the card's memory in use may come before
+/// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
+#[cfg(windows)]
+const REAL_MARGIN: u64 = 256 << 20;
+/// Since the start: askings of [`room`] that found room by the free space in
+/// texture blocks alone, with the card's memory in use at its budget.
+#[cfg(windows)]
+static ROOM_REAL: [std::sync::atomic::AtomicU64; 1] = [const { std::sync::atomic::AtomicU64::new(0) }; 1];
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
@@ -2419,6 +2463,7 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    back_to_card(&all, memory);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -2430,6 +2475,102 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+}
+
+/// Host copies made in the PC's memory while the card had no room
+/// ([`textures_in_pc`]) stayed there for good: sampled over the bus for the
+/// rest of the session (open item of v0.2.0-pre.5). Here, once the card is
+/// well under its line again (a tenth of the budget below it, so that what
+/// comes back does not put it over at once), those that nothing holds (no
+/// list not yet reset, no descriptor slot: the sweep's own rules, so no
+/// shader can be reading them) and that were not used for 2 s and 4 frames
+/// are let go, at most 64 MB a look; the next use makes the copy again,
+/// in the card's memory as there is room, and uploads the title's bytes.
+/// `VICTORY_TEXTURES_BACK=0`: they stay in the PC's memory, as before.
+/// Called by [`let_go_idle`] with the table of textures held (a texture
+/// leaves it before it is freed).
+#[cfg(windows)]
+fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MOST: u64 = 64 << 20;
+    const IDLE_MS: u64 = 2_000;
+    const IDLE_FRAMES: u64 = 4;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0")) {
+        return;
+    }
+    let Some([budget, used, ..]) = memory else { return };
+    if budget == 0 {
+        return;
+    }
+    let used = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+    let line = room_line(budget);
+    let below = line.saturating_sub(budget / 10);
+    if used >= below {
+        return;
+    }
+    // Taken out of the list, and the list's lock let go: [`hosted`] takes
+    // it while it holds a texture's `made`, which is taken here below.
+    let mut list = std::mem::take(&mut *IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()));
+    if list.is_empty() {
+        return;
+    }
+    let room = (below - used).min(MOST);
+    let (mut went, mut bytes) = (0u64, 0u64);
+    list.retain(|&at| {
+        // Freed: out of the list.
+        if !all.contains(&at) {
+            return false;
+        }
+        if bytes >= room {
+            return true;
+        }
+        // SAFETY: in the table, held by the caller: not freed meanwhile.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else {
+            // Let go already (the next copy is made where there is room).
+            return false;
+        };
+        if !in_pc_heap(&host.texture) {
+            return false;
+        }
+        let idle = used != 0
+            && crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)
+            && !crate::texture::host_wrote(at)
+            && std::sync::Arc::strong_count(host) == 1
+            && crate::host::references(&host.texture) == 1;
+        if !idle {
+            return true;
+        }
+        // As the sweep lets one go (`let_go_idle`): its staging state with
+        // it, under the lock, so that the next use uploads it again.
+        crate::texture::unstage(at as This);
+        r.host.wanted.store(u32::MAX, Relaxed);
+        r.host.used.store(0, Relaxed);
+        if let Some((host, _)) = made.take() {
+            r.host.gone.store(true, Relaxed);
+            went += 1;
+            bytes += host.bytes;
+            crate::host::retire(host);
+        }
+        false
+    });
+    // Back with those added meanwhile.
+    IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).extend(list);
+    if went > 0 {
+        let n = IN_PC_BACK[0].fetch_add(went, Relaxed) + went;
+        IN_PC_BACK[1].fetch_add(bytes, Relaxed);
+        if n == went || n / 500 != (n - went) / 500 {
+            tracing::info!(
+                so_far = n,
+                mb = IN_PC_BACK[1].load(Relaxed) >> 20,
+                now = went,
+                "textures in the PC's memory let go to be made again in the card's memory, the card having room (VICTORY_TEXTURES_BACK=0: they stay)"
+            );
+        }
     }
 }
 
@@ -2725,6 +2866,32 @@ pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
 #[cfg(windows)]
 thread_local! {
     static IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last host texture this thread made went into the PC's memory
+    /// (set by [`host_texture_as`], taken by [`hosted`]).
+    static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Title textures (by address) whose host copy was made in the PC's memory
+/// ([`textures_in_pc`]): [`back_to_card`] lets those copies go once the card
+/// has room again, so that their next use makes them in the card's memory.
+#[cfg(windows)]
+static IN_PC_LIST: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Since the start: host copies in the PC's memory let go to be made again
+/// in the card's memory ([`back_to_card`]), their bytes.
+#[cfg(windows)]
+pub(crate) static IN_PC_BACK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether `texture` lies in a custom heap of the PC's memory (as
+/// [`host_texture_as`] makes textures [`textures_in_pc`]); a reserved
+/// texture (no heap) is not.
+#[cfg(windows)]
+fn in_pc_heap(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut props = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a plain query into a struct of ours.
+    unsafe { texture.GetHeapProperties(Some(&raw mut props), None) }
+        .is_ok_and(|()| props.Type == D3D12_HEAP_TYPE_CUSTOM && props.MemoryPoolPreference == D3D12_MEMORY_POOL_L0)
 }
 
 /// Textures made in the PC's memory ([`in_pc`]) since the start: count, bytes.
@@ -2904,6 +3071,7 @@ fn host_texture_as(
     }
     if let Some(t) = &texture {
         if pc {
+            MADE_IN_PC.set(true);
             use std::sync::atomic::Ordering::Relaxed;
             // SAFETY: a plain query of the texture's size.
             let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[t.GetDesc()]) }.SizeInBytes;
