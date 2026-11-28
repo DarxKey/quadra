@@ -294,6 +294,97 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    /// What many small buffer copies cost the recording thread and the card
+    /// (a measurement, not a check). On an RTX 4090, 2026-11-28: 10,000
+    /// copies of 512 bytes are recorded in 2 ms and run by the card in 0.3
+    /// to 0.5 ms, out of upload memory or between its own buffers; with two
+    /// barriers around each, 1,000 copies take the card 2.3 ms. The copies
+    /// are cheap: what stands between them is not.
+    #[test]
+    #[ignore]
+    fn small_copies_cost() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(host) = super::host() else {
+            return;
+        };
+        const N: u64 = 10_000;
+        const ALL: u64 = 64 << 20;
+        let (upload, _) = host.upload_buffer(ALL).unwrap();
+        let card = host.uav_buffer(ALL).unwrap();
+        let other = host.uav_buffer(ALL).unwrap();
+        // SAFETY (all below): plain objects of a live device; lists closed
+        // before they are executed; buffers alive until the queue is idle.
+        let (allocator, list, fence) = unsafe {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.Close().unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            (allocator, list, fence)
+        };
+        let mut value = 0u64;
+        // The time to record and the time until the card has run it, the
+        // least of five.
+        let mut run = |name: &str, record: &dyn Fn(&ID3D12GraphicsCommandList)| {
+            let (mut least_record, mut least_card) = (f64::MAX, f64::MAX);
+            for _ in 0..5 {
+                unsafe {
+                    allocator.Reset().unwrap();
+                    list.Reset(&allocator, None).unwrap();
+                    let recording = std::time::Instant::now();
+                    record(&list);
+                    list.Close().unwrap();
+                    least_record = least_record.min(recording.elapsed().as_secs_f64() * 1e3);
+                    let sent = std::time::Instant::now();
+                    host.queue.ExecuteCommandLists(&[Some(list.clone().into())]);
+                    value += 1;
+                    host.queue.Signal(&fence, value).unwrap();
+                    while fence.GetCompletedValue() < value {
+                        std::hint::spin_loop();
+                    }
+                    least_card = least_card.min(sent.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            println!("{name}: recorded in {least_record:.2} ms, run by the card in {least_card:.2} ms");
+        };
+        let to = |buffer: &ID3D12Resource, state| super::transition(buffer, D3D12_RESOURCE_STATE_COMMON, state);
+        let back = |buffer: &ID3D12Resource, state| super::transition(buffer, state, D3D12_RESOURCE_STATE_COMMON);
+        run("nothing", &|_| {});
+        run("one copy of 5 MB out of upload memory", &|list| unsafe {
+            list.ResourceBarrier(&[to(&card, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyBufferRegion(&card, 0, &upload, 0, N * 512);
+            list.ResourceBarrier(&[back(&card, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        });
+        for (bytes, apart) in [(512u64, 512u64), (512, 4096), (64, 4096), (4096, 4096)] {
+            run(&format!("{N} copies of {bytes} bytes out of upload memory, {apart} apart"), &|list| unsafe {
+                list.ResourceBarrier(&[to(&card, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                for i in 0..N {
+                    list.CopyBufferRegion(&card, i * apart, &upload, i * apart, bytes);
+                }
+                list.ResourceBarrier(&[back(&card, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            });
+        }
+        run(&format!("{N} copies of 512 bytes between buffers on the card, 4096 apart"), &|list| unsafe {
+            list.ResourceBarrier(&[to(&card, D3D12_RESOURCE_STATE_COPY_DEST), to(&other, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            for i in 0..N {
+                list.CopyBufferRegion(&card, i * 4096, &other, i * 4096, 512);
+            }
+            list.ResourceBarrier(&[back(&card, D3D12_RESOURCE_STATE_COPY_DEST), back(&other, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        });
+        run("one copy of 40 MB between buffers on the card", &|list| unsafe {
+            list.ResourceBarrier(&[to(&card, D3D12_RESOURCE_STATE_COPY_DEST), to(&other, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&card, 0, &other, 0, N * 4096);
+            list.ResourceBarrier(&[back(&card, D3D12_RESOURCE_STATE_COPY_DEST), back(&other, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        });
+        run(&format!("{} copies of 4096 bytes out of upload memory, each between two barriers", N / 10), &|list| unsafe {
+            for i in 0..N / 10 {
+                list.ResourceBarrier(&[to(&card, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyBufferRegion(&card, i * 4096, &upload, i * 4096, 4096);
+                list.ResourceBarrier(&[back(&card, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+        });
+        drop((upload, card, other));
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

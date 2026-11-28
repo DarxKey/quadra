@@ -3068,9 +3068,13 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 /// for the first time, is read as it was before that flight.
 fn fill_is_titles(src: usize, len: usize) -> bool {
     const SMALL: usize = 64 << 10;
-    static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
-    on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
+    fill_title() && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
+}
+
+/// `VICTORY_FILL_TITLE=1` ([`fill_is_titles`]). In a build with diagnostics
+/// it may be one of the switches `VICTORY_AB` changes while the title runs.
+fn fill_title() -> bool {
+    crate::asked_for!("VICTORY_FILL_TITLE")
 }
 
 /// Diagnostics: the waits for flights, by what waited, why it was not done
@@ -8369,7 +8373,7 @@ fn split_line(frames: f64) {
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
-         bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
+         bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only in {:.0} calls, {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
          as they were, {:.1} MB to go up in {:.0} runs (VICTORY_SEND_CHANGED)",
         a[0],
@@ -8382,6 +8386,7 @@ fn split_line(frames: f64) {
         a[3],
         a[4],
         a[5],
+        a[13],
         a[6],
         a[7] / 1e6,
         a[8] / 1e6,

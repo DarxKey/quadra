@@ -2207,6 +2207,116 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
+/// Diagnostics: the title's calls with barrier groups since the last line by
+/// the strongest thing they hold, and their barriers by kind (0 global, 1
+/// texture, 2 buffer), accesses before and after and, for textures, layouts
+/// before and after.
+#[cfg(all(windows, feature = "diagnostics"))]
+type GroupsSeen = (
+    std::collections::HashMap<&'static str, u64>,
+    std::collections::HashMap<(u32, u32, u32, u32, u32), u64>,
+);
+
+#[cfg(all(windows, feature = "diagnostics"))]
+static GROUPS_SEEN: std::sync::Mutex<Option<GroupsSeen>> = std::sync::Mutex::new(None);
+
+/// Reads a call's groups as `D3D12_BARRIER_GROUP`s for [`GROUPS_SEEN`]:
+/// today each call is one wait for every earlier shader write, whatever it
+/// holds (699 a frame in the opening, run T07 of 2026-11-28).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_groups(count: u32, groups: *const u8) {
+    const UNORDERED: u32 = 0x10;
+    // Unordered access, stream output, copy and resolve destinations, a
+    // ray-tracing structure written.
+    const WRITES: u32 = 0x10 | 0x100 | 0x400 | 0x1000 | 0x8000;
+    // (Through the kernel, which reports what is not there instead of
+    // faulting; the groups are on the caller's stack or in its heap, which
+    // `crate::host::read_into` does not read: it knows title memory alone.)
+    fn peek(at: *const u8, into: &mut [u8]) -> bool {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut got = 0usize;
+        // SAFETY: a buffer of ours of that many bytes; the kernel checks the source.
+        let read = unsafe { ReadProcessMemory(GetCurrentProcess(), at.cast(), into.as_mut_ptr().cast(), into.len(), &mut got) };
+        read != 0 && got == into.len()
+    }
+    let mut barriers: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
+    let (mut rank, mut class) = (0, "no barrier in its groups");
+    let mut strongest = |r: u32, c: &'static str| {
+        if r > rank {
+            (rank, class) = (r, c);
+        }
+    };
+    'groups: for g in 0..count.min(64) as usize {
+        let mut head = [0u8; 16];
+        if groups.is_null() || !peek(groups.wrapping_add(g * 16), &mut head) {
+            strongest(9, "groups that cannot be read");
+            break;
+        }
+        let word = |raw: &[u8], i: usize| u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
+        let (kind, n) = (word(&head, 0), word(&head, 1));
+        let at = u64::from_le_bytes([head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15]]) as usize;
+        let size = match kind {
+            0 => 16,
+            1 => 64,
+            2 => 40,
+            _ => {
+                strongest(8, "a group of a kind not known");
+                break;
+            }
+        };
+        for b in 0..n.min(256) as usize {
+            let mut raw = [0u8; 64];
+            if !peek((at + b * size) as *const u8, &mut raw[..size]) {
+                strongest(9, "groups that cannot be read");
+                break 'groups;
+            }
+            let (before, after) = (word(&raw, 2), word(&raw, 3));
+            let layouts = if kind == 1 { (word(&raw, 4), word(&raw, 5)) } else { (0, 0) };
+            barriers.push((kind, before, after, layouts.0, layouts.1));
+            match kind {
+                0 => strongest(4, "a global barrier"),
+                2 if (before | after) & WRITES != 0 => strongest(3, "a buffer written before or after"),
+                1 if before & after & UNORDERED != 0 => strongest(2, "a texture shaders write before and after"),
+                _ => strongest(1, "only textures changing use, or buffers read before and after"),
+            }
+        }
+    }
+    let mut seen = GROUPS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    *seen.0.entry(class).or_default() += 1;
+    for b in barriers {
+        *seen.1.entry(b).or_default() += 1;
+    }
+}
+
+/// [`GROUPS_SEEN`], taken, per frame.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn groups_line(frames: f64) {
+    let Some((calls, barriers)) = GROUPS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let mut calls: Vec<_> = calls.into_iter().collect();
+    calls.sort_by_key(|c| std::cmp::Reverse(c.1));
+    let calls: Vec<String> = calls.iter().map(|(what, n)| format!("{:.1} with {what}", *n as f64 / frames)).collect();
+    let mut barriers: Vec<_> = barriers.into_iter().collect();
+    barriers.sort_by_key(|b| std::cmp::Reverse(b.1));
+    let kinds = barriers.len();
+    let barriers: Vec<String> = barriers
+        .iter()
+        .take(24)
+        .map(|((kind, before, after, from, to), n)| {
+            let name = ["global", "texture", "buffer"].get(*kind as usize).copied().unwrap_or("?");
+            format!("{:.1} {name} access {before:#x} to {after:#x} layout {from:#x} to {to:#x}", *n as f64 / frames)
+        })
+        .collect();
+    tracing::info!(
+        "  the title's barrier groups per frame, calls by the strongest thing in them: {}; their barriers ({kinds} kinds, the most first): {}",
+        calls.join(", "),
+        barriers.join("; ")
+    );
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
@@ -2217,6 +2327,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        note_groups(count, _groups);
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
