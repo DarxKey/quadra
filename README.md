@@ -21,13 +21,17 @@ the commit that adds a switch says what it does and its default:
   the title's threads on the fast cores first (`VICTORY_TITLE_AFFINITY`), refreshes handed to the kept threads
   several at a time (`VICTORY_WIDE_CHUNK`, `VICTORY_WIDE_THREADS`), helpers waited for awake
   (`VICTORY_WAIT_SPIN`, `VICTORY_PASSES_HOT`), a submission's asking begun beside its first steps
-  (`VICTORY_ASK_FIRST`).
+  (`VICTORY_ASK_FIRST`), a submission sent by a thread of its own while the next one is prepared (trustno1
+  PR #1066, `VICTORY_SUBMIT_SPLIT`, on in `play-foxhound.ps1`).
 - *Copies from the title's memory*: refreshed pages compared with the AVX2 routine, fewer allocations on the way
-  (trustno1 PR #498), the interval of the hash of guarded textures (`VICTORY_TEXTURE_HASH_EVERY`), a cap on a
-  frame's texture pass (`VICTORY_TEXSPK_PASS_MS`).
+  (trustno1 PR #498), refreshes that have nothing new found without a lock (trustno1 PR #1094), memory the card
+  may only read left out of what shaders are taken to write (trustno1 PR #1014, `VICTORY_GPU_RO_SKIP`), the
+  interval of the hash of guarded textures (`VICTORY_TEXTURE_HASH_EVERY`), a cap on a frame's texture pass
+  (`VICTORY_TEXSPK_PASS_MS`).
 - *Draws and pipelines*: bake draws of written-down lists translated at the title's call (`VICTORY_THIN_BAKE`),
   targets and depth that do not ask for their state at every draw, the pipeline library not saved again
-  mid-burst, the render targets' room sized by the peak they have held, a larger budget for indirect lists.
+  mid-burst, the render targets' room sized by the peak they have held, a larger budget for indirect lists,
+  small textures packed back to back that no longer make one another's slots null (trustno1 PR #1264).
 - *Presentation*: frames shown as soon as presented where DXGI allows tearing (`VICTORY_SWAP_BUFFERS`).
 - *Diagnostics*: how much of what a refresh copies really differs (`VICTORY_COPY_DENSITY`), the view heap sizes
   the host accepts (`VICTORY_VIEWS_PROBE`), a sampling profiler that stops at the title's code, and more of the
