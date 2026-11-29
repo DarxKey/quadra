@@ -5061,24 +5061,69 @@ impl Shadow {
         }
     }
 
-    /// Copies the pages of `[from, to)` written after their last copy
-    /// (`written`: last writes by page, in page order; `now`: this
-    /// asking), whole pages within the buffer.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
-        let base = self.start as usize / PAGE;
-        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writes = written.iter().peekable();
-        // Pages the range holds in part are never noted in `copied`, and
-        // were copied again at every refresh of the range, written or not:
-        // of the heap's buffer views alone two ends for each of 4,400
-        // copies, every frame. A range that was taken whole, and not written
-        // since, is as it was.
-        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
+    /// The stale byte runs of `[from, to)` (from, to, taken before), the
+    /// pages taken before and written since with their last copy, and the
+    /// whole pages (indices into `copied`) to mark copied once the bytes
+    /// are in. `written`: last writes by page, in page order; `ranged`: the
+    /// last asking that took a range holding all of `[from, to)`, or 0.
+    ///
+    /// With `ranged` set every page of the range was taken at least then,
+    /// so only the pages in `written` can be stale: those alone are looked
+    /// at, not every page of a buffer of hundreds of MB. (Rixnei, trustno1
+    /// PR #2049.)
+    #[allow(clippy::too_many_arguments)]
+    fn collect_stale_runs(
+        start: usize,
+        end: usize,
+        base: usize,
+        copied: &[AtomicU64],
+        from: usize,
+        to: usize,
+        ranged: u64,
+        written: &[(usize, u64)],
+    ) -> (Vec<(usize, usize, bool)>, Vec<(usize, u64)>, Vec<usize>) {
+        let mut runs = Vec::new();
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let mut stamp: Vec<usize> = Vec::new();
+        let first_page = from / PAGE;
         let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
+        if ranged > 0 {
+            let mut run: Option<(usize, usize)> = None;
+            for &(page, write) in written {
+                if page < first_page {
+                    continue;
+                }
+                if page > last {
+                    break;
+                }
+                let taken = copied[page - base].load(Ordering::Relaxed).max(ranged);
+                if write > taken {
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        stamp.push(page - base);
+                    }
+                    again_at.push((page, taken));
+                    match &mut run {
+                        Some((_, end_p)) if *end_p == page => *end_p = page + 1,
+                        Some((first_p, end_p)) => {
+                            runs.push(((*first_p * PAGE).max(from), (*end_p * PAGE).min(to), true));
+                            run = Some((page, page + 1));
+                        }
+                        None => run = Some((page, page + 1)),
+                    }
+                }
+            }
+            if let Some((first_p, end_p)) = run {
+                runs.push(((first_p * PAGE).max(from), (end_p * PAGE).min(to), true));
+            }
+            return (runs, again_at, stamp);
+        }
+        let mut writes = written.iter().peekable();
+        while writes.peek().is_some_and(|&&(p, _)| p < first_page) {
+            writes.next();
+        }
+        let mut run = None::<(usize, bool)>;
+        for page in first_page..=last {
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
                     writes.next();
@@ -5086,14 +5131,12 @@ impl Shadow {
                 }
                 _ => 0,
             };
-            let cur = self.copied[page - base].load(Ordering::Relaxed);
-            let taken = cur.max(ranged);
+            let taken = copied[page - base].load(Ordering::Relaxed);
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    self.copied[page - base].store(now, Ordering::Release);
+                    stamp.push(page - base);
                 }
                 // Cut where pages taken before meet pages never taken.
                 let again = taken != 0;
@@ -5115,14 +5158,38 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        let bytes = self.take_all(runs);
+        (runs, again_at, stamp)
+    }
+
+    /// Copies the pages of `[from, to)` written after their last copy
+    /// (`written`: last writes by page, in page order; `now`: this
+    /// asking), whole pages within the buffer.
+    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        let base = self.start as usize / PAGE;
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Pages the range holds in part are never noted in `copied`, and
+        // were copied again at every refresh of the range, written or not:
+        // of the heap's buffer views alone two ends for each of 4,400
+        // copies, every frame. A range that was taken whole, and not written
+        // since, is as it was.
+        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        let (runs, again_at, stamp) =
+            Self::collect_stale_runs(self.start as usize, (self.start + self.len) as usize, base, &self.copied, from, to, ranged, written);
+        let runs = if again_at.is_empty() { runs } else { by_parts(runs, &again_at, &crate::watch::parts_written(&again_at)) };
+        let bytes = if runs.is_empty() { 0 } else { self.take_all(runs) };
+        // Marked copied only now that the bytes are in: `nothing_new_with`
+        // reads `copied` without `copy_lock`. (trustno1 27d312d3.)
+        for i in stamp {
+            self.copied[i].store(now, Ordering::Release);
+        }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
             let update_longest = to - from >= prev1_len;
             let seq = self.ranged_seq.load(Ordering::Relaxed);
-            self.ranged_seq.store(seq + 1, Ordering::Release);
+            self.ranged_seq.store(seq + 1, Ordering::Relaxed);
+            // The odd number before the range, for readers on other threads.
+            std::sync::atomic::fence(Ordering::Release);
             self.ranged[0].0.store(from, Ordering::Relaxed);
             self.ranged[0].1.store(to, Ordering::Relaxed);
             self.ranged[0].2.store(now, Ordering::Relaxed);
@@ -7119,5 +7186,48 @@ mod wide_chunk_tests {
             });
             assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1), "n {n}, single {single}, chunk {chunk}");
         }
+    }
+
+    /// [`Shadow::collect_stale_runs`]: looking only at the written pages when
+    /// the range was taken whole gives what the scan of every page gives.
+    #[test]
+    fn collect_stale_runs_sparse_ranged_matches_dense_scan() {
+        use super::{PAGE, Shadow};
+        use std::sync::atomic::AtomicU64;
+
+        let base = 100usize;
+        let pages = 32usize;
+        let start = base * PAGE + 256;
+        let end = (base + pages) * PAGE - 128;
+        let from = base * PAGE + 512;
+        let to = (base + pages - 1) * PAGE + 1024;
+        let ranged = 10u64;
+        let init: Vec<u64> = (0..pages).map(|i| [0, 5, 10, 25, 0][i % 5]).collect();
+        let written: Vec<(usize, u64)> = vec![
+            (base - 1, 99),
+            (base, 12),
+            (base + 1, 15),
+            (base + 3, 20),
+            (base + 5, 10),
+            (base + 8, 30),
+            (base + 9, 11),
+            (base + 10, 11),
+            (base + pages - 1, 40),
+            (base + pages + 2, 99),
+        ];
+        let sparse_cells: Vec<AtomicU64> = init.iter().map(|&v| AtomicU64::new(v)).collect();
+        let sparse = Shadow::collect_stale_runs(start, end, base, &sparse_cells, from, to, ranged, &written);
+        let dense_cells: Vec<AtomicU64> = init.iter().map(|&v| AtomicU64::new(v.max(ranged))).collect();
+        let dense = Shadow::collect_stale_runs(start, end, base, &dense_cells, from, to, 0, &written);
+        assert_eq!(sparse, dense);
+        let stamp = &sparse.2;
+        assert!(!stamp.contains(&0));
+        assert!(!stamp.contains(&(pages - 1)));
+        assert!(stamp.contains(&1));
+        assert!(stamp.contains(&8));
+
+        let empty_cells: Vec<AtomicU64> = (0..pages).map(|_| AtomicU64::new(0)).collect();
+        let (r, a, s) = Shadow::collect_stale_runs(start, end, base, &empty_cells, from, to, ranged, &[]);
+        assert!(r.is_empty() && a.is_empty() && s.is_empty());
     }
 }
