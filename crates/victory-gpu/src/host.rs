@@ -9516,6 +9516,11 @@ impl Batch {
         // When `!many`, no-ops were already filtered out so every remaining span
         // is real copy work: schedule 1 per task for maximum parallelism.
         let chunk = if many { MANY_CHUNK } else { 1 };
+        // Longest first (`VICTORY_TAIL_HELP`): the last to end is not a long
+        // one begun last. (Each copy's refresh is on its own.)
+        if !many && crate::shadow::tail_help() {
+            spans.sort_unstable_by_key(|s| std::cmp::Reverse(s.2 - s.1));
+        }
         let span_chunks = spans.len().div_ceil(chunk);
         crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
             let mut noops = 0u64;

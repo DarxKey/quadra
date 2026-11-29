@@ -1911,7 +1911,25 @@ fn wide_threads() -> usize {
         tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         Some(n)
     });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    // (Counted once: asked at every spread of work it was a call into the
+    // system each time, 0.2 % of the submitting thread in profile BB02.)
+    static COUNTED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    asked.unwrap_or_else(|| *COUNTED.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8)))
+}
+
+/// `VICTORY_TAIL_HELP=1` (off by default): the thread that spread work over
+/// the helpers ([`wide_each_scoped`]) and is done with its own share takes
+/// the jobs waiting in the helpers' queue (the pieces a helper's long copy
+/// was cut into, [`wide_each`]) while helpers are still at work, instead of
+/// sleeping until they are done; and a submission's refreshes go to the
+/// threads longest first (`Batch::refresh_front`).
+///
+/// Why: in the 13:04 street (profile BB02, quadra21) the submitting thread
+/// slept 11.5 % of its time (about 4.4 ms a frame) waiting there for the
+/// last helper, while the helpers, summed, were idle 85 % of theirs.
+pub(crate) fn tail_help() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TAIL_HELP").is_some_and(|v| v == "1"))
 }
 
 fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {
@@ -2164,6 +2182,32 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
     }));
     workers.scoped_rem.store(0, Ordering::Release);
     workers.busy_at.store(now_us(), Ordering::Relaxed);
+    if tail_help() {
+        // While helpers finish their chunks: the jobs their copies were cut
+        // into wait in the queue, and are taken here too.
+        while workers.scoped_running.load(Ordering::Acquire) > 0 {
+            let job = {
+                let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let job = q.jobs.pop_front();
+                if job.is_some() {
+                    workers.there.fetch_sub(1, Ordering::AcqRel);
+                }
+                job
+            };
+            match job {
+                Some(job) => job(),
+                None => {
+                    // Awake a little for a job or the end; then asleep below.
+                    spin_for(wait_spin(), || {
+                        workers.scoped_running.load(Ordering::Acquire) == 0 || workers.there.load(Ordering::Acquire) > 0
+                    });
+                    if workers.there.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     spin(|| workers.scoped_running.load(Ordering::Acquire) == 0);
     let panicked = {
         let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
