@@ -864,10 +864,25 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host: Vec<Barrier> = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            if let Some(hb) = host_barrier(list, b) {
+                host.push(hb);
+            }
+            // A depth texture with a stencil plane has a second twin for
+            // that plane's unordered access views: the barrier on it too.
+            // (Rixnei, trustno1 PR #2049: distant objects flickered.)
+            if b.kind == 2
+                && !b.first.is_null()
+                && let Some(plane) = crate::resource::twin_plane_resource(b.first)
+            {
+                use windows::core::Interface;
+                host.push(Barrier {
+                    first: plane.as_raw().cast_const().cast(),
+                    ..*b
+                });
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
