@@ -1002,6 +1002,38 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// Batched [`constant_slot`] for many dynamic slots pointing into the same
+/// `buffer`, taking `SHADER_HEAPS`'s read lock once and caching the host heap.
+#[cfg(windows)]
+pub(crate) fn constant_slots(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    slots: &[(usize, u32, u64, u32)],
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
+    for &(heap, index, gpu, size) in slots {
+        let host = match cached {
+            Some((id, h)) if id == heap => h,
+            _ => {
+                let h = if heaps.iter().any(|&(_, _, id)| id == heap) {
+                    // SAFETY: registered heaps are live (removed when dropped).
+                    unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
+                } else {
+                    None
+                };
+                cached = Some((heap, h));
+                h
+            }
+        };
+        if let Some(host) = host {
+            host.constant_at(index, buffer, gpu, size);
+        }
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {

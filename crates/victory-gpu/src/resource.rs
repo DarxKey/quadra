@@ -3019,22 +3019,32 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if !pc
-        && fills(desc)
+    if fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
-            crate::pool::texture(
-                &host.device,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
-            )
+            let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
+            if pc {
+                crate::pool::texture_pc(&host.device, (&raw const d).cast(), state)
+            } else {
+                crate::pool::texture(&host.device, (&raw const d).cast(), state)
+            }
         }
     {
+        if pc {
+            note_in_pc(&host.device, &t);
+        }
         crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+            format!(
+                "texture {}x{} f{} flags {:#x} ({})",
+                d.width,
+                d.height,
+                d.format,
+                d.flags,
+                if pc { "in a PC block" } else { "in a block" }
+            )
         });
         return Some(t);
     }
@@ -3085,25 +3095,34 @@ fn host_texture_as(
     }
     if let Some(t) = &texture {
         if pc {
-            MADE_IN_PC.set(true);
-            use std::sync::atomic::Ordering::Relaxed;
-            // SAFETY: a plain query of the texture's size.
-            let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[t.GetDesc()]) }.SizeInBytes;
-            let n = IN_PC_MADE[0].fetch_add(1, Relaxed) + 1;
-            IN_PC_MADE[1].fetch_add(bytes, Relaxed);
-            if n == 1 || n.is_multiple_of(1000) {
-                tracing::info!(
-                    so_far = n,
-                    mb = IN_PC_MADE[1].load(Relaxed) >> 20,
-                    "textures made in the PC's memory, the card having no room (VICTORY_TEXTURES_IN_PC=0: they wait)"
-                );
-            }
+            note_in_pc(&host.device, t);
         }
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}{}", d.width, d.height, d.format, d.flags, if pc { " (PC memory)" } else { "" })
         });
     }
     texture
+}
+
+/// Updates PC-memory texture flags, counters, and periodic totals.
+#[cfg(windows)]
+fn note_in_pc(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    MADE_IN_PC.set(true);
+    // SAFETY: a plain query of the texture's size.
+    let bytes = unsafe { device.GetResourceAllocationInfo(0, &[texture.GetDesc()]) }.SizeInBytes;
+    let n = IN_PC_MADE[0].fetch_add(1, Relaxed) + 1;
+    IN_PC_MADE[1].fetch_add(bytes, Relaxed);
+    if n == 1 || n.is_multiple_of(1000) {
+        tracing::info!(
+            so_far = n,
+            mb = IN_PC_MADE[1].load(Relaxed) >> 20,
+            "textures made in the PC's memory, the card having no room (VICTORY_TEXTURES_IN_PC=0: they wait)"
+        );
+    }
 }
 
 /// The host copy of title texture `this` if it is made and was made
