@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ahead;
 mod ambient;
+#[cfg(windows)]
+mod pairmiss;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]

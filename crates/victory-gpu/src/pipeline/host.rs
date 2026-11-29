@@ -479,8 +479,7 @@ impl HostPipeline {
             // Test branch (trustno1's translator): its own slots this engine does
             // not bind yet are left out with their pipelines, and counted in the log.
             if t.root_uavs.iter().any(|&s| {
-                s == victory_shader::emit::SLOT_PAIR_MISSES
-                    || s == victory_shader::emit::SLOT_MEET
+                s == victory_shader::emit::SLOT_MEET
                     || s == victory_shader::emit::SLOT_SAMPLED
             }) || t.root_srvs.contains(&victory_shader::emit::SLOT_VIEW_ADDRESSES)
             {
@@ -533,6 +532,7 @@ impl HostPipeline {
                     // address and its fault notes.
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
+                            || slot == victory_shader::emit::SLOT_PAIR_MISSES
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
