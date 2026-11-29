@@ -706,6 +706,11 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // The submission's one asking stands: nothing to do here (below, under
+    // the journal's lock, the same; this skips the walk of the ranges).
+    if is_kept() {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -722,8 +727,29 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if journal().kept {
         return;
     }
-    // The runs asked about: pieces close together, with the pages between
-    // them, which the kernel's asking walks and resets too.
+    let runs = ahead_runs(&pieces);
+    // Those pages held ([`hold_pages`]) until the answers are in the journal.
+    let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    for &(i, k, ..) in &runs {
+        ask_run(&pieces[i..k], &mut asked, &mut written);
+    }
+    note_hot(&written);
+    let mut j = journal_mut();
+    ahead_normalize(&mut asked);
+    j.ahead_asked = next_asking();
+    j.ahead = asked;
+    let now = j.ahead_asked;
+    for (page, parts) in written {
+        j.note(page, parts, now);
+    }
+}
+
+/// The runs [`ask_ahead`] and [`ask_once`] ask about, of `pieces` (page
+/// ranges in order): pieces close together, with the pages between them,
+/// which the kernel's asking walks and resets too. Each is (first piece,
+/// past the last piece, first page, past the last page).
+fn ahead_runs(pieces: &[(usize, usize)]) -> Vec<(usize, usize, usize, usize)> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -740,21 +766,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         runs.push((i, k, first, last));
         i = k;
     }
-    // Those pages held ([`hold_pages`]) until the answers are in the journal.
-    let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for &(i, k, ..) in &runs {
-        ask_run(&pieces[i..k], &mut asked, &mut written);
-    }
-    note_hot(&written);
-    let mut j = journal_mut();
-    ahead_normalize(&mut asked);
-    j.ahead_asked = next_asking();
-    j.ahead = asked;
-    let now = j.ahead_asked;
-    for (page, parts) in written {
-        j.note(page, parts, now);
-    }
+    runs
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -895,6 +907,9 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    if is_kept() {
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
@@ -926,15 +941,44 @@ pub(crate) fn once() -> bool {
 }
 
 /// With [`once`]: asks about `ranges` (everything a submission's lists
-/// refresh) as [`ask_ahead`] does, and lets that asking stand until
-/// [`ask_once_end`].
+/// refresh) in one pass, the runs [`ask_ahead`] would ask and the ranges
+/// that lie alone too ([`ask_run_all`]), and lets that asking stand until
+/// [`ask_once_end`]. (It was [`ask_ahead`] and then [`ask_rest`]: two
+/// passes over the ranges, two holds and two numbers; upstream 5c604fec.)
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
     ask_once_end();
-    ask_ahead(ranges);
-    ask_rest(ranges);
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        // Not view memory known by its bits (as in `ask_ahead`).
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if pieces.is_empty() {
+        return;
+    }
+    pieces.sort_unstable();
+    pieces.dedup();
+    let runs = ahead_runs(&pieces);
+    // Those pages held ([`hold_pages`]) until the answers are in the journal.
+    let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    for &(i, k, ..) in &runs {
+        ask_run_all(&pieces[i..k], &mut asked, &mut written);
+    }
+    note_hot(&written);
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.note(page, parts, now);
+    }
+    ahead_normalize(&mut asked);
+    j.kept = !asked.is_empty();
+    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+    j.ahead = asked;
 }
 
 /// `VICTORY_ASK_FIRST` (on by default since quadra21, `0` turns it off; with
@@ -1046,8 +1090,8 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
     true
 }
 
-/// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
-/// asking stands.
+/// [`ask_more`] (and [`ask_ahead`] before it, in a test): what the asking
+/// that stands left to `writes`, each range alone, and the asking stands.
 fn ask_rest(ranges: &[(usize, usize)]) {
     // (Read, not taken: holding only its own pages ([`hold_pages`]), this
     // asking lets other threads ask meanwhile, and the journal goes on
@@ -1098,6 +1142,10 @@ fn ask_rest(ranges: &[(usize, usize)]) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    // (No asking stands: nothing to end, and no lock of the journal taken.)
+    if !is_kept() {
+        return;
+    }
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
@@ -1110,8 +1158,11 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    if len == 0 || !is_kept() {
+        return;
+    }
     let mut j = journal_mut();
-    if !j.kept || len == 0 {
+    if !j.kept {
         return;
     }
     let now = next_asking();
@@ -1156,6 +1207,31 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     let (a, b) = pieces.split_at(pieces.len() / 2);
     ask_run(a, asked, written);
     ask_run(b, asked, written);
+}
+
+/// [`ask_run`] for [`ask_once`]'s single pass: a piece alone is asked too
+/// (what is not write-watched stays with [`writes`]), and a run inside one
+/// of the last ones asked is not asked again.
+fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+    if pieces.is_empty() {
+        return;
+    }
+    let first = pieces[0].0;
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    if asked.iter().rev().take(4).any(|&(x, y)| x <= first && last <= y) {
+        return;
+    }
+    if let Some(pages) = kernel_written(first, last) {
+        written.extend(pages);
+        asked.push((first, last));
+        return;
+    }
+    if pieces.len() == 1 {
+        return;
+    }
+    let (a, b) = pieces.split_at(pieces.len() / 2);
+    ask_run_all(a, asked, written);
+    ask_run_all(b, asked, written);
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -4406,6 +4482,39 @@ mod tests {
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The single pass of [`ask_once`] asks the runs of ranges close
+    /// together and the ranges that lie alone; memory that is not
+    /// write-watched is left to `writes`. (Other tests end the asking that
+    /// stands at any time: what is looked at is what it noted, which stays.)
+    #[test]
+    fn single_pass_ask_once_asks_runs_and_lone_ranges() {
+        // SAFETY: fresh allocations, freed at the end.
+        let alloc = |pages: usize, watch: u32| unsafe {
+            VirtualAlloc(std::ptr::null(), pages * PAGE, MEM_RESERVE | MEM_COMMIT | watch, PAGE_READWRITE)
+        } as usize;
+        let (a, b, unwatched) = (alloc(4, MEM_WRITE_WATCH), alloc(2, MEM_WRITE_WATCH), alloc(2, 0));
+        assert!(a != 0 && b != 0 && unwatched != 0);
+        let _ = writes(a, a + 4 * PAGE, false).expect("watched a");
+        let _ = writes(b, b + 2 * PAGE, false).expect("watched b");
+        // SAFETY: committed pages of ours.
+        unsafe {
+            ((a + 2 * PAGE) as *mut u8).write_volatile(3);
+            ((b + PAGE) as *mut u8).write_volatile(5);
+        }
+        let ranges = [(a, a + PAGE), (a + 2 * PAGE, a + 3 * PAGE), (b, b + 2 * PAGE), (unwatched, unwatched + 2 * PAGE)];
+        ask_once(&ranges);
+        let noted = |page: usize| journal().written.contains_key(&page);
+        assert!(noted(a / PAGE + 2), "the run's written page was not noted");
+        assert!(noted(b / PAGE + 1), "the lone range's written page was not noted");
+        ask_once_end();
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(unwatched as *mut _, 0, MEM_RELEASE);
+            VirtualFree(b as *mut _, 0, MEM_RELEASE);
+            VirtualFree(a as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     /// An asking begun on the thread kept for it is made when it has been
