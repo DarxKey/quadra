@@ -1978,18 +1978,52 @@ pub(crate) static DYNAMIC_LOW: [std::sync::atomic::AtomicU32; 2] =
 /// sets the most). 2^18 ran out in the title's bigger places (session
 /// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
 /// refused, with 2,639 indirect draws and dispatches).
+///
+/// On a capped host (NVIDIA) they come out of the title's slots, so
+/// `VICTORY_DYNAMIC_SLOTS` there is the number taken (even, at least
+/// [`DYNAMIC`], leaving the title at least [`CAPPED_TITLE_KEPT`]); unset,
+/// [`DYNAMIC`] as before. trustno1 `d7c2d8a7` takes 393,216 there (with
+/// 262,144 up to 1,900 draws went without as a new area streamed in; no
+/// title slot past 475,711 on its walk), but this fork once saw the title
+/// reach about 720,000: [`note_title_slot`] says how high it goes here.
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static SET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
+            .and_then(|v| v.trim().parse::<u32>().ok())
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        let most = null.saturating_sub(CAPPED_TITLE_KEPT).max(DYNAMIC);
+        return set.map_or(DYNAMIC, |n| (n & !1).clamp(DYNAMIC, most));
     }
-    null.saturating_sub(count).min(most).max(DYNAMIC)
+    null.saturating_sub(count).min(set.unwrap_or(DYNAMIC << 2)).max(DYNAMIC)
+}
+
+/// The title slots a capped host heap keeps whatever `VICTORY_DYNAMIC_SLOTS`
+/// asks: 2^19.
+const CAPPED_TITLE_KEPT: u32 = 1 << 19;
+
+/// The highest title slot a draw has asked to be made so far.
+static TITLE_HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Notes title slot `index` asked for in a heap of `count` title slots:
+/// each time the highest so far passes another 16,384, a line says it, with
+/// the room left below the dynamic slots. A plain load on the common path.
+fn note_title_slot(index: u32, count: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if index <= TITLE_HIGHEST.load(Relaxed) {
+        return;
+    }
+    let before = TITLE_HIGHEST.fetch_max(index, Relaxed);
+    if index > before && index >> 14 != before >> 14 && index >= 1 << 18 {
+        tracing::info!(
+            index,
+            count,
+            left = count.saturating_sub(index + 1),
+            "the highest title view slot asked for so far"
+        );
+    }
 }
 
 /// Finds the first contiguous run of `n` zero bits in `words` within `[lo, hi)`.
@@ -4014,6 +4048,9 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        if !self.sampler {
+            note_title_slot(index, self.count);
+        }
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
