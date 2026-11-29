@@ -5048,8 +5048,48 @@ impl Host {
                     // card do them one after the other.
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
+                    // With `VICTORY_CARD_PULL`: the card copies title memory
+                    // in place into the CPU's sides first, then from there
+                    // to the card sides; those ranges are not in `dirty`'s
+                    // (`crate::shadow::card_dirty`).
+                    let pulls: Vec<(usize, Vec<crate::shadow::Pull>)> = dirty
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (shadow, _))| (i, shadow.card_take_pulled()))
+                        .filter(|(_, p)| !p.is_empty())
+                        .collect();
+                    if !pulls.is_empty() {
+                        let mut staged = Vec::new();
+                        for (i, pulled) in &pulls {
+                            let Some((staging, _, _)) = dirty[*i].0.card_sides() else {
+                                continue;
+                            };
+                            for p in pulled {
+                                list.CopyBufferRegion(staging, p.from as u64, &p.source, p.at, (p.to - p.from) as u64);
+                            }
+                            staged.push(transition(staging, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                        }
+                        if !staged.is_empty() {
+                            list.ResourceBarrier(&staged);
+                        }
+                        for (i, pulled) in &pulls {
+                            let shadow = &dirty[*i].0;
+                            let Some((staging, _, _)) = shadow.card_sides() else {
+                                continue;
+                            };
+                            for p in pulled {
+                                list.CopyBufferRegion(&shadow.buffer, p.from as u64, staging, p.from as u64, (p.to - p.from) as u64);
+                            }
+                            let bytes: u64 = pulled.iter().map(|p| (p.to - p.from) as u64).sum();
+                            crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
+                            crate::shadow::CARD_STATS[1].fetch_add(pulled.len() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    let pulled_of = |shadow: &crate::shadow::Shadow| -> Option<&Vec<crate::shadow::Pull>> {
+                        pulls.iter().find(|(i, _)| std::ptr::eq(Arc::as_ptr(&dirty[*i].0), shadow)).map(|(_, p)| p)
+                    };
                     if let Some(own) = &own {
-                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
+                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)) || pulled_of(shadow).is_some());
                     }
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, _)) = shadow.card_sides() else {
@@ -5065,7 +5105,7 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if own.is_none() && before.is_some() && (!ranges.is_empty() || pulled_of(shadow).is_some()) {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
@@ -5102,7 +5142,15 @@ impl Host {
                             // (In order: the next of the same piece, of the
                             // tens of thousands there are, says nothing.)
                             let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
+                            // (What the card copied from title memory in
+                            // place is hashed again too, in order with the
+                            // rest.)
+                            let mut hashed: Vec<(usize, usize)> = ranges.to_vec();
+                            if let Some(pulled) = pulled_of(shadow) {
+                                hashed.extend(pulled.iter().map(|p| (p.from, p.to)));
+                                hashed.sort_unstable();
+                            }
+                            for run in hashed.iter().map(|&(a, b)| shadow.card_run(a, b)) {
                                 match runs.last_mut() {
                                     Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
                                     _ => runs.push(run),

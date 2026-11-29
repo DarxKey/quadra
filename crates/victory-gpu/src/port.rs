@@ -287,6 +287,7 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
+    crate::shadow::pull_log(frames);
     if constants_on() {
         let c: Vec<f64> = CONSTANTS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -366,17 +367,32 @@ pub(crate) fn constant_view(at: u64, len: u64, root: bool) -> Option<(ID3D12Reso
         CONSTANTS[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let found = |whole: &[(u64, u64, ID3D12Resource, u64)]| {
-        whole.iter().find(|w| w.0 <= at && at + len <= w.1).map(|w| (w.2.clone(), w.3 + (at - w.0)))
+    let Some((buffer, offset)) = in_place(at, len) else {
+        CONSTANTS[3].fetch_add(1, Ordering::Relaxed);
+        return None;
     };
+    CONSTANTS[if root { 4 } else { 0 }].fetch_add(1, Ordering::Relaxed);
+    CONSTANTS[1].fetch_add(len, Ordering::Relaxed);
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+    Some((buffer, gpu))
+}
+
+/// A host buffer over the title memory `[at, at + len)` where the title has
+/// it, and the offset of `at` in it: the region of the title's 32-bit
+/// graphics memory that holds it, opened through a view of ours (as port
+/// #1 does) once, with one buffer over all of it. `None` if the memory is
+/// not there or not one stretch of a section (asked once per 64 KiB page).
+pub(crate) fn in_place(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    if len == 0 || at.checked_add(len).is_none_or(|end| end > LOW) {
+        return None;
+    }
+    let found = |whole: &[(u64, u64, ID3D12Resource, u64)]| whole.iter().find(|w| w.0 <= at && at + len <= w.1).map(|w| (w.2.clone(), at - w.0));
     if let Some(found) = found(&WHOLE.lock().unwrap_or_else(|e| e.into_inner())) {
-        CONSTANTS[if root { 4 } else { 0 }].fetch_add(1, Ordering::Relaxed);
-        CONSTANTS[1].fetch_add(len, Ordering::Relaxed);
         return Some(found);
     }
     let page = at & !(K64 - 1);
     if REFUSED.lock().unwrap_or_else(|e| e.into_inner()).contains(&page) {
-        CONSTANTS[3].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let made = (|| {
@@ -387,7 +403,7 @@ pub(crate) fn constant_view(at: u64, len: u64, root: bool) -> Option<(ID3D12Reso
             Some(i) => i,
             None => {
                 let region = open_region(&host.device, page, end)
-                    .map_err(|(_, why)| tracing::warn!(at = format_args!("{at:#x}"), len, why, "renderer port 1, constants in place: not opened, filled as before"))
+                    .map_err(|(_, why)| tracing::warn!(at = format_args!("{at:#x}"), len, why, "title memory in place: not opened, done as before"))
                     .ok()?;
                 regions.push(region);
                 STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -398,30 +414,24 @@ pub(crate) fn constant_view(at: u64, len: u64, root: bool) -> Option<(ID3D12Reso
         };
         let r = &regions[i];
         let buffer = crate::inplace::place(&host.device, &r.heap, 0, r.end - r.start)
-            .map_err(|e| tracing::warn!(error = %e, "renderer port 1, constants in place: no buffer over the region, filled as before"))
+            .map_err(|e| tracing::warn!(error = %e, "title memory in place: no buffer over the region, done as before"))
             .ok()?;
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         tracing::info!(
             start = format_args!("{:#x}", r.start),
             bytes = r.end - r.start,
-            "renderer port 1, constants in place: the title's constants in this stretch are read by the card where the title wrote them"
+            "title memory in place: a stretch of the title's graphics memory the card reads where the title wrote it"
         );
         Some((r.start, r.end, buffer, gpu))
     })();
     let Some(made) = made else {
         REFUSED.lock().unwrap_or_else(|e| e.into_inner()).push(page);
-        CONSTANTS[3].fetch_add(1, Ordering::Relaxed);
         return None;
     };
     let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
     whole.push(made);
-    let found = found(&whole);
-    if found.is_some() {
-        CONSTANTS[if root { 4 } else { 0 }].fetch_add(1, Ordering::Relaxed);
-        CONSTANTS[1].fetch_add(len, Ordering::Relaxed);
-    }
-    found
+    found(&whole)
 }
 
 #[cfg(test)]

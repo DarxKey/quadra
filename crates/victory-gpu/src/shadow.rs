@@ -140,6 +140,91 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// With [`card_pull`]: offsets of the copy whose title bytes the card
+    /// copies into the CPU's side itself, from the title memory in place
+    /// (a buffer over it, and the offset there), not taken yet.
+    pull: Mutex<Vec<Pull>>,
+    /// Those taken by [`card_dirty`], for the list that sends
+    /// ([`Shadow::card_take_pulled`]).
+    pulled: Mutex<Vec<Pull>>,
+}
+
+/// A range of a copy in the card's memory that the card copies from title
+/// memory in place: offsets in the copy, the buffer over title memory and
+/// the offset of the range's first byte there.
+#[derive(Clone)]
+pub(crate) struct Pull {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) source: ID3D12Resource,
+    pub(crate) at: u64,
+}
+
+/// `VICTORY_CARD_PULL=1` (off by default): the title bytes of a copy in the
+/// card's memory are copied into its CPU's side by the card, from the title
+/// memory in place ([`crate::port::in_place`]: the title's 32-bit graphics
+/// memory), instead of by our threads. What to copy is found as before; the
+/// card does the moving, at the start of the list that sends the copy's
+/// changes to its card side, and then sends them as before. The CPU's side
+/// stays what the card side holds, so what shaders wrote is found and merged
+/// as before.
+///
+/// Why: in the 13:04 street (series AY) the submitting thread took 12.6 ms
+/// a frame to copy 65 MB of title memory into these CPU's sides, of a 37 ms
+/// frame the card was idle behind for 6 ms.
+///
+/// What changes: the bytes are read when the card runs the list, not when
+/// the submission is prepared: what the title writes in between goes too.
+pub(crate) fn card_pull() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_PULL").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame line: bytes and ranges the card copied from title
+/// memory in place ([`card_pull`]), bytes copied by our threads because the
+/// memory was not there.
+static PULLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The line of [`card_pull`], with the frame-rate line.
+pub(crate) fn pull_log(frames: f64) {
+    if !card_pull() {
+        return;
+    }
+    let p: Vec<f64> = PULLS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "title bytes copied by the card from title memory in place, per frame (VICTORY_CARD_PULL=1): {:.1} MB in {:.0} ranges; {:.1} MB copied by our threads (not in place)",
+        p[0] / 1048576.0,
+        p[1],
+        p[2] / 1048576.0,
+    );
+}
+
+/// `ranges` (joined, in order) without what `cut` (joined, in order) holds.
+fn minus(ranges: &[(usize, usize)], cut: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut c = 0;
+    for &(from, to) in ranges {
+        while c < cut.len() && cut[c].1 <= from {
+            c += 1;
+        }
+        let (mut from, mut k) = (from, c);
+        while from < to {
+            match cut.get(k) {
+                Some(&(a, b)) if a < to => {
+                    if a > from {
+                        out.push((from, a));
+                    }
+                    from = from.max(b);
+                    k += 1;
+                }
+                _ => {
+                    out.push((from, to));
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -766,16 +851,31 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Arc<Vec<(usize, usiz
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
+                let all = joined(std::mem::take(&mut *dirty));
+                // Ranges the card copies from title memory in place go up
+                // from there, not as the CPU's side has them now.
+                let pull = std::mem::take(&mut *c.pull.lock().unwrap_or_else(|e| e.into_inner()));
+                let (ranges, all) = if pull.is_empty() {
+                    let all = Arc::new(all);
+                    (Arc::clone(&all), all)
+                } else {
+                    let cut = joined(pull.iter().map(|p| (p.from, p.to)).collect());
+                    let ranges = minus(&all, &cut);
+                    let mut both = all;
+                    both.extend_from_slice(&cut);
+                    c.pulled.lock().unwrap_or_else(|e| e.into_inner()).extend(pull);
+                    (Arc::new(ranges), Arc::new(joined(both)))
+                };
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
-                    sent.note_joined(sent_as, Arc::clone(&ranges));
+                    sent.note_joined(sent_as, all);
                 }
                 ranges
             });
+        let pulled = || shadow.card.as_ref().is_some_and(|c| !c.pulled.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         if let Some(ranges) = ranges
-            && !ranges.is_empty()
+            && (!ranges.is_empty() || pulled())
         {
             out.push((shadow, ranges));
         }
@@ -5369,6 +5469,9 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from < to && card_pull() && self.pull(from, to) {
+            return to - from;
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         #[cfg(feature = "diagnostics")]
@@ -5434,6 +5537,45 @@ impl Shadow {
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
+    }
+
+    /// [`card_pull`]'s part of [`Shadow::copy`]: title memory `[from, to)`
+    /// (inside the buffer) goes to the card's copy from where the title has
+    /// it, if it is there; `false` leaves the copy to the caller.
+    fn pull(&self, from: usize, to: usize) -> bool {
+        let Some(card) = self.card.as_ref().filter(|_| self.place.is_none() && !crate::host::upcheck::on()) else {
+            return false;
+        };
+        let Some((source, at)) = crate::port::in_place(from as u64, (to - from) as u64) else {
+            PULLS[2].fetch_add((to - from) as u64, Ordering::Relaxed);
+            return false;
+        };
+        let start = self.start as usize;
+        PULLS[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+        PULLS[1].fetch_add(1, Ordering::Relaxed);
+        {
+            let mut pull = card.pull.lock().unwrap_or_else(|e| e.into_inner());
+            match pull.last_mut() {
+                // (The next range of the same buffer, as refreshes go.)
+                Some(last) if last.to == from - start && last.source == source && last.at + (last.to - last.from) as u64 == at => last.to = to - start,
+                _ => pull.push(Pull { from: from - start, to: to - start, source, at }),
+            }
+        }
+        // A snapshot taken meanwhile is not current.
+        self.changed(from - start, to - start);
+        // (As `card_changed_runs`: the copy is looked at by `card_dirty`.)
+        if !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = card.me.get()
+        {
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
+        true
+    }
+
+    /// The ranges [`card_dirty`] took for the card to copy from title memory
+    /// in place ([`card_pull`]); taken.
+    pub(crate) fn card_take_pulled(&self) -> Vec<Pull> {
+        self.card.as_ref().map(|c| std::mem::take(&mut *c.pulled.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default()
     }
 
     /// Shaders store in it what is not declared: from here on only the dwords
@@ -5773,6 +5915,8 @@ impl Shadow {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
+                pull: Mutex::default(),
+                pulled: Mutex::default(),
             });
         }
         let shadow = Arc::new(shadow);
@@ -5931,6 +6075,8 @@ mod land_tests {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
+            pull: Mutex::default(),
+            pulled: Mutex::default(),
         });
         Some(shadow)
     }
@@ -6377,6 +6523,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                     size,
+                    pull: Mutex::default(),
+                    pulled: Mutex::default(),
                 };
                 (on_card, Some(card))
             }
@@ -6606,6 +6754,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
+        pull: Mutex::default(),
+        pulled: Mutex::default(),
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -6696,6 +6846,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len,
+                pull: Mutex::default(),
+                pulled: Mutex::default(),
             };
             (on_card, Some(card))
         }
@@ -7149,6 +7301,21 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod pull_tests {
+    use super::minus;
+
+    #[test]
+    fn minus_cuts_what_the_card_copies_from_the_ranges_sent_from_the_cpu_side() {
+        assert_eq!(minus(&[(0, 100)], &[]), vec![(0, 100)]);
+        assert_eq!(minus(&[(0, 100)], &[(0, 100)]), vec![]);
+        assert_eq!(minus(&[(0, 100)], &[(10, 20), (30, 40)]), vec![(0, 10), (20, 30), (40, 100)]);
+        assert_eq!(minus(&[(0, 10), (20, 30), (50, 60)], &[(5, 25)]), vec![(0, 5), (25, 30), (50, 60)]);
+        assert_eq!(minus(&[(10, 20)], &[(0, 5), (25, 30)]), vec![(10, 20)]);
+        assert_eq!(minus(&[(10, 20), (30, 40)], &[(0, 15), (35, 50)]), vec![(15, 20), (30, 35)]);
+    }
 }
 
 #[cfg(test)]
