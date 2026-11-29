@@ -182,7 +182,7 @@ pub(crate) fn cards() -> bool {
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
 /// - Unknown (`None`, e.g. WARP): `(16, 512)` MiB.
-/// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is below 12 GiB): 16 MiB,
+/// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is below 12 GiB): half a MiB,
 ///   and 18% of the budget between 512 and 2048 MiB. At 512 an RTX 4070
 ///   SUPER (budget 11,229 MB) kept 592 MB of copies on the card and 5.7 GB in
 ///   the PC's memory, which its shaders read over the bus: the opening
@@ -192,7 +192,7 @@ pub(crate) fn cards() -> bool {
 ///   27-44 ms a frame, and the release build ran gameplay at 21-25 fps
 ///   (2026-11-26, logs coolfox-20261126-134258 / -140021 / -140546).
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
-///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
+///   ~13.5–15.2 GiB): `(1, 2048)` MiB.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
 ///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
 ///   still leave headroom for textures and render targets.
@@ -204,9 +204,16 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
     if budget_mb <= TWELVE_GIB_MB {
-        (16, (budget_mb * 18 / 100).clamp(512, 2048))
+        // Half a MiB, not sixteen (trustno1 65dc0af3, superboynick): the copies between half a
+        // MiB and sixteen are most of what the CPU searches for shader writes. On an RTX 5070 Ti
+        // Laptop (budget 11,176 MB) in the dense city the search went from 377 MB a frame to
+        // 14.7, and the frame from 470 ms to 189. The floor `resolve_card_limits` applies is what
+        // sets this, so 0 says "half a MiB".
+        (0, (budget_mb * 18 / 100).clamp(512, 2048))
     } else if budget_mb < TWENTY_GIB_MB {
-        (4, 2048)
+        // 1 MiB, not 4 (trustno1 5b66a1d0): on an RTX 5080 the CPU compared 82-100 MB a frame
+        // of copies of 1 to 4 MiB.
+        (1, 2048)
     } else {
         (1, (budget_mb / 4).min(8192))
     }
@@ -222,7 +229,9 @@ fn resolve_card_limits(
 ) -> (u64, u64) {
     const MIB: u64 = 1 << 20;
     let (default_min_mb, default_max_mb) = default_card_limits_mb(local_vram_budget);
-    let min_bytes = min_mb_override.unwrap_or(default_min_mb).saturating_mul(MIB).max(MIB);
+    // Half a MiB is the smallest copy worth handing to the card: below that the per-copy
+    // bookkeeping costs more than the search it saves.
+    let min_bytes = min_mb_override.unwrap_or(default_min_mb).saturating_mul(MIB).max(512 << 10);
     let max_bytes = max_mb_override.unwrap_or(default_max_mb).saturating_mul(MIB);
     (min_bytes, max_bytes)
 }
@@ -6870,16 +6879,16 @@ mod window_tests {
         // Unknown (WARP / query failure): the old baseline. <= 12 GiB: 18% of
         // the budget, 512 to 2048 MiB.
         assert_eq!(default_card_limits_mb(None), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(2 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1474));
-        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2021));
-        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2048));
+        assert_eq!(default_card_limits_mb(Some(2 * GIB)), (0, 512));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (0, 1474));
+        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (0, 2021));
+        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (0, 2048));
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
-        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 2048));
+        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (1, 2048));
+        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (1, 2048));
+        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (1, 2048));
+        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (1, 2048));
 
         // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
         assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));
@@ -6887,9 +6896,9 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(32 * GIB)), (1, 8192));
         assert_eq!(default_card_limits_mb(Some(48 * GIB)), (1, 8192));
 
-        // Explicit env overrides always win, clamp min to >= 1 MiB, and saturate on overflow.
+        // Explicit env overrides always win, clamp min to >= half a MiB, and saturate on overflow.
         assert_eq!(resolve_card_limits(Some(32 * GIB), Some(8), Some(4096)), (8 * MIB, 4096 * MIB));
-        assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
+        assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (512 << 10, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
     }
