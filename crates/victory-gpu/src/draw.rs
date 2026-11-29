@@ -1228,6 +1228,12 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
+    // With `VICTORY_INPLACE_CONSTANTS`: a constant buffer read where the
+    // title wrote it, no refresh nor fill (`crate::port`). The buffer is
+    // held by the region for good.
+    if !srv && let Some((_, gpu)) = crate::port::constant_view(address, len, true) {
+        return Some(gpu);
+    }
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
@@ -1978,8 +1984,8 @@ impl State {
         }
         const RENDER_TARGET: u32 = 0x4;
         // Not again while the list stands at the epoch they were brought
-        // there at ([`State::targets_ready`]; `VICTORY_TARGETS_READY=0`:
-        // every draw asks, as before).
+        // there at ([`State::targets_ready`]; off by default since quadra21,
+        // every draw asks; `VICTORY_TARGETS_READY=1` turns it on).
         let cached = targets_ready();
         if !cached || self.targets_ready != list.epoch() {
             for &t in &self.targets {
@@ -4910,6 +4916,12 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // With `VICTORY_INPLACE_CONSTANTS`: read where the
+                        // title wrote them, no fill (`crate::port`).
+                        if let Some((buffer, gpu)) = crate::port::constant_view(address as u64, u64::from(size), false) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -6162,10 +6174,11 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 /// Whether a draw skips asking for its targets' and depth texture's states
 /// when the list has not changed since the last draw brought them there
-/// ([`State::targets_ready`]; `VICTORY_TARGETS_READY=0`: every draw asks).
+/// ([`State::targets_ready`]; `VICTORY_TARGETS_READY=1`; off by default
+/// since quadra21: every draw asks).
 fn targets_ready() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGETS_READY").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGETS_READY").is_some_and(|v| v == "1"))
 }
 
 /// The frame [`PASS_FRAME_NANOS`] counts for, and the nanoseconds its runs

@@ -257,6 +257,7 @@ pub(crate) fn forget(at: usize, len: usize) {
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let before = regions.len();
     regions.retain(|r| r.end <= at || r.start >= end);
+    WHOLE.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.1 <= at || w.0 >= end);
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
     bounds(&regions);
 }
@@ -286,6 +287,17 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
+    if constants_on() {
+        let c: Vec<f64> = CONSTANTS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "renderer port 1, constants in place (VICTORY_INPLACE_CONSTANTS=1), per frame: {:.0} table views read in place and {:.0} root views ({:.0} KB),              filled as before: {:.0} not 256-byte aligned, {:.0} where no region opens",
+            c[0],
+            c[4],
+            c[1] / 1024.0,
+            c[2],
+            c[3],
+        );
+    }
     if !on() {
         return;
     }
@@ -309,6 +321,107 @@ pub(crate) fn log(frames: f64) {
         s[6],
         s[7],
     );
+}
+
+// The hybrid of renderer port #1 (`VICTORY_INPLACE_CONSTANTS`, off by
+// default). Port #1 whole made the submitting thread 13 ms shorter and the
+// card 16 ms longer (RISULTATI F31, F40): everything the card read and wrote
+// in the title's 32-bit memory went over the bus, the skinning outputs too.
+// Here only constant buffer views of that memory read it in place: the
+// title's CPU wrote them, the card reads each a few times, and every one of
+// them was a fill (some 6,000 a frame: a copy into upload memory at
+// submission, on the PC or on the card from the host copy). The title's
+// buffers stay host copies in the card's memory, as before.
+
+/// `VICTORY_INPLACE_CONSTANTS`: `1` constant buffer views of the title's
+/// 32-bit graphics memory read it in place; unset or anything else: off.
+pub(crate) fn constants_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Read once, here: the switch of the hybrid.
+    *ON.get_or_init(|| std::env::var("VICTORY_INPLACE_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// One buffer over each region opened for the hybrid: start, end, the
+/// buffer, its GPU address.
+static WHOLE: Mutex<Vec<(u64, u64, ID3D12Resource, u64)>> = Mutex::new(Vec::new());
+
+/// 64 KiB pages a region could not be opened over (not asked again).
+static REFUSED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Since the last line: views in place, their bytes; not in place because
+/// not 256-byte aligned, because the region could not be opened; root views
+/// in place.
+static CONSTANTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The host buffer and GPU address that show the title's constants at
+/// `[at, at + len)` in place, with [`constants_on`], if in its 32-bit
+/// graphics memory, 256-byte aligned and one stretch of a section; `None`
+/// leaves the caller to fill as before. `root`: for a root view (counted
+/// apart).
+pub(crate) fn constant_view(at: u64, len: u64, root: bool) -> Option<(ID3D12Resource, u64)> {
+    if !constants_on() || len == 0 || at.checked_add(len).is_none_or(|end| end > LOW) {
+        return None;
+    }
+    if at % 256 != 0 {
+        CONSTANTS[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let found = |whole: &[(u64, u64, ID3D12Resource, u64)]| {
+        whole.iter().find(|w| w.0 <= at && at + len <= w.1).map(|w| (w.2.clone(), w.3 + (at - w.0)))
+    };
+    if let Some(found) = found(&WHOLE.lock().unwrap_or_else(|e| e.into_inner())) {
+        CONSTANTS[if root { 4 } else { 0 }].fetch_add(1, Ordering::Relaxed);
+        CONSTANTS[1].fetch_add(len, Ordering::Relaxed);
+        return Some(found);
+    }
+    let page = at & !(K64 - 1);
+    if REFUSED.lock().unwrap_or_else(|e| e.into_inner()).contains(&page) {
+        CONSTANTS[3].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let made = (|| {
+        let host = crate::host::host()?;
+        let end = (at + len).next_multiple_of(K64);
+        let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let i = match regions.iter().position(|r| r.start <= page && end <= r.end) {
+            Some(i) => i,
+            None => {
+                let region = open_region(&host.device, page, end)
+                    .map_err(|(_, why)| tracing::warn!(at = format_args!("{at:#x}"), len, why, "renderer port 1, constants in place: not opened, filled as before"))
+                    .ok()?;
+                regions.push(region);
+                STATS[0].fetch_add(1, Ordering::Relaxed);
+                STATS[1].fetch_add(regions[regions.len() - 1].end - regions[regions.len() - 1].start, Ordering::Relaxed);
+                bounds(&regions);
+                regions.len() - 1
+            }
+        };
+        let r = &regions[i];
+        let buffer = crate::inplace::place(&host.device, &r.heap, 0, r.end - r.start)
+            .map_err(|e| tracing::warn!(error = %e, "renderer port 1, constants in place: no buffer over the region, filled as before"))
+            .ok()?;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        tracing::info!(
+            start = format_args!("{:#x}", r.start),
+            bytes = r.end - r.start,
+            "renderer port 1, constants in place: the title's constants in this stretch are read by the card where the title wrote them"
+        );
+        Some((r.start, r.end, buffer, gpu))
+    })();
+    let Some(made) = made else {
+        REFUSED.lock().unwrap_or_else(|e| e.into_inner()).push(page);
+        CONSTANTS[3].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+    whole.push(made);
+    let found = found(&whole);
+    if found.is_some() {
+        CONSTANTS[if root { 4 } else { 0 }].fetch_add(1, Ordering::Relaxed);
+        CONSTANTS[1].fetch_add(len, Ordering::Relaxed);
+    }
+    found
 }
 
 #[cfg(test)]

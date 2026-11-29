@@ -1360,7 +1360,8 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// a list costing the driver about 2.9 MB of the PC's memory at creation. A
 /// prelude is used only while its list's submission runs, so a list takes
 /// one then and gives it back at its reset; the lists in the air hold
-/// theirs. `VICTORY_PRELUDE_POOL=0`: each list keeps its own, as before.
+/// theirs. `VICTORY_PRELUDE_POOL=1`; off by default since quadra21: each
+/// list keeps its own.
 static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
@@ -1376,7 +1377,7 @@ const PRELUDES_KEPT: usize = 256;
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_some_and(|v| v == "1"))
 }
 
 /// Preludes alive (held by a list or kept), for the memory line.
@@ -3784,9 +3785,9 @@ pub(crate) fn settle_for_fence() {
 }
 
 /// Whether a draw that finds no free dynamic descriptor slot waits for the
-/// next landing without the submission lock (`VICTORY_DYNAMIC_WAIT=1`; off
-/// by default: everything in the air is settled under the submission lock,
-/// as before, [`settle_for_fence`]).
+/// next landing without the submission lock (on by default since quadra21;
+/// `VICTORY_DYNAMIC_WAIT=0`: everything in the air is settled under the
+/// submission lock, as before, [`settle_for_fence`]).
 ///
 /// Why: the slots come back flight by flight, when the thread that lands
 /// flights is done with one (`Detached::release_tables`), and that thread
@@ -3800,7 +3801,7 @@ pub(crate) fn settle_for_fence() {
 /// way: then, and without the relay, as before.
 fn dynamic_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DYNAMIC_WAIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DYNAMIC_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame-rate line: draws that found no free dynamic
