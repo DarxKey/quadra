@@ -967,12 +967,21 @@ pub(crate) fn remapped(at: usize, len: usize) {
     }
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
+    // Pages are mapped one after the other; threads that write the same
+    // texture regions in bursts overlap or touch the last range, in either
+    // direction (upstream 2fe2d4cc).
     if let Some(last) = ranges.last_mut()
-        && last.1 == start
+        && start <= last.1
+        && end >= last.0
     {
-        last.1 = end;
+        last.0 = last.0.min(start);
+        last.1 = last.1.max(end);
         return;
+    }
+    if ranges.len() >= MOST {
+        // Bursts over the same regions shrink to a few ranges once joined:
+        // only what is still too much is let go.
+        join(&mut ranges);
     }
     if ranges.len() >= MOST {
         // No pass runs (no shader that picks textures by index is bound):
