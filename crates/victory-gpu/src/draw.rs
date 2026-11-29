@@ -2298,6 +2298,14 @@ impl State {
                     }
                     continue;
                 }
+                if slot == victory_shader::emit::SLOT_MEET {
+                    // Ours: the face-relocation counter (`host::bind_defrag_counter`).
+                    if compute && let Some(gpu) = crate::host::bind_defrag_counter(&list.list) {
+                        // SAFETY: an open list; the buffer lives for the process.
+                        unsafe { l.SetComputeRootUnorderedAccessView(param, gpu) };
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {

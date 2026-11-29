@@ -39,6 +39,62 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// The switches that pick the form of a translation, by name and value in its
+/// key. Without them there, a run with `VICTORY_WAVE_WIDE=0` was served the
+/// translations an earlier run of the same executable had cached with the
+/// switch unset. Runs with `VICTORY_LOOPS_WAVE=0`, `VICTORY_LDS_FIRST_INIT=0`
+/// (the water light's tests, #739), `VICTORY_LDS_INIT_HOIST=0`,
+/// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
+/// were. The other switches the translator reads are in the key another way or
+/// change no translation: the tests check each of them.
+const KEYED: [&str; 45] = [
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WATER_VOLUME_PORTALS",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_LDS_WRITE_ONLY_OK",
+    "VICTORY_LDS_LAST_RESORT",
+    "VICTORY_WAVE_WIDE_FALLBACK",
+    "VICTORY_WAVE_WIDE_FALLBACK_SKIP",
+    "VICTORY_F16_NEAREST",
+    "VICTORY_FILTER_3D",
+    "VICTORY_HELPER_OWN",
+    "VICTORY_FIRSTLANE_OWN",
+    "VICTORY_FIRST_HALF",
+    "VICTORY_STRICT_JOINS",
+    "VICTORY_UNIFORM_LOADS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_BVH_BOUNDS",
+    "VICTORY_BVH_MISS",
+    "VICTORY_NAN_SCRUB",
+    "VICTORY_MEMORY_NEAR",
+    "VICTORY_MESH_LINK",
+    "VICTORY_QUAD_DIVERGENT",
+    "VICTORY_THREAD_TICKET",
+    "VICTORY_LDS_LOOP_ATOMICS",
+    "VICTORY_LDS_BOUNDS",
+    "VICTORY_LDS_BOUNDS_EXEMPT",
+    "VICTORY_LDS_MESH_FREE",
+    "VICTORY_RAW_HIGH",
+    "VICTORY_LOOPS_WAVE",
+    "VICTORY_LDS_FIRST_INIT",
+    "VICTORY_LDS_INIT_HOIST",
+    "VICTORY_HDR_CLAMP",
+    "VICTORY_SAMPLED_MARKS",
+    "VICTORY_DEFRAG",
+    "VICTORY_SAFE_SINGLE_WAVE",
+    "VICTORY_CODE_TABLE_AFTER",
+    "VICTORY_WAVE_FOLDED",
+    "VICTORY_WAVE_FOLDED_ONLY",
+    "VICTORY_WAVE_FOLDED_SKIP",
+    "VICTORY_WAVE_PAIR",
+    "VICTORY_WAVE_PAIR_NOT",
+    "VICTORY_MINMAX_NONZERO",
+    "VICTORY_MED3_CLAMP",
+];
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -60,34 +116,21 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `VICTORY_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_FILTER_3D",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_LDS_LOOP_ATOMICS",
-            "VICTORY_LDS_BOUNDS",
-            "VICTORY_THREAD_TICKET",
-        ] {
+        // So are the switches that pick the form of a translation ([`KEYED`]).
+        for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
+            append_setting_value(&mut bytes, std::env::var_os(name).as_deref());
+        }
+        // `VICTORY_BVH_MISS` is in that list by its value, but whether rays
+        // miss every node is that and the title's builder being off
+        // (`victory_shader::emit::bvh_miss`). `victory play` sets the switch
+        // always and the menu's RAY TRACING sets the builder: under one key
+        // a run with the builder was served the translations of the runs
+        // without it, and a run without it those of a run with. Keyed only
+        // where the switch is set: the caches of runs without it are what
+        // they were.
+        if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(if victory_shader::emit::bvh_miss() { b"rays miss every node\0".as_slice() } else { b"rays walk: the builder runs\0" });
         }
         // So is whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
@@ -99,8 +142,32 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
+        if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
+            bytes.push(0);
+        }
+        // And sampled-slot marks (`VICTORY_SAMPLED_MARKS=1`): shaders translated
+        // with root UAV `u251` (`SLOT_SAMPLED`) must never be served when the
+        // switch is off, or `draw` leaves the root UAV unbound and the GPU faults.
+        if victory_shader::emit::sampled_marks_on() {
+            bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        // Ray-tracing node tests answering no hit (`VICTORY_BVH_NO_HIT=1`,
+        // opt-in; off by default and never active with `VICTORY_BVH_BUILDER=1`).
+        // Keyed only when active so default full-traversal caches stay valid.
+        if victory_shader::emit::bvh_no_hit() {
+            bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
+        }
+        // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
+        // bytes. Only when on, so the translations cached without it keep
+        // their key.
+        if victory_shader::emit::constants_raw() {
+            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -109,6 +176,17 @@ fn build() -> [u8; 32] {
         hash.update(&value.to_le_bytes());
     }
     *hash.finalize().as_bytes()
+}
+
+/// Unset can select a built-in policy while an explicitly empty value opts out.
+/// Encode presence separately. Environment values cannot contain a NUL.
+fn append_setting_value(bytes: &mut Vec<u8>, value: Option<&std::ffi::OsStr>) {
+    bytes.push(b'=');
+    bytes.push(u8::from(value.is_some()));
+    if let Some(value) = value {
+        bytes.extend_from_slice(value.as_encoded_bytes());
+    }
+    bytes.push(0);
 }
 
 /// What tells one set of translations from another ([`build`]).

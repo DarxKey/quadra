@@ -476,14 +476,15 @@ impl HostPipeline {
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
-            // Test branch (trustno1's translator): its own slots this engine does
-            // not bind yet are left out with their pipelines, and counted in the log.
+            // trustno1's translator: the sampled-slot marks (`VICTORY_SAMPLED_MARKS=1`,
+            // off) and the view addresses of ray-tracing shaders (only with the
+            // structure builder) are slots this engine does not bind: such a
+            // pipeline is left out and logged, never given a wrong address.
             if t.root_uavs.iter().any(|&s| {
-                s == victory_shader::emit::SLOT_MEET
-                    || s == victory_shader::emit::SLOT_SAMPLED
+                s == victory_shader::emit::SLOT_SAMPLED
             }) || t.root_srvs.contains(&victory_shader::emit::SLOT_VIEW_ADDRESSES)
             {
-                tracing::warn!(hash = %shader.hash, "TEST: a translated shader needs a slot this engine does not bind; its pipeline is left out");
+                tracing::warn!(hash = %shader.hash, "a translated shader needs a slot this engine does not bind; its pipeline is left out");
                 return None;
             }
             let mut stage = Stage {
@@ -533,6 +534,7 @@ impl HostPipeline {
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
                             || slot == victory_shader::emit::SLOT_PAIR_MISSES
+                            || slot == victory_shader::emit::SLOT_MEET
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
