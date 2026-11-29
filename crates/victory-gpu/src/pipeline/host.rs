@@ -476,6 +476,17 @@ impl HostPipeline {
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
+            // Test branch (trustno1's translator): its own slots this engine does
+            // not bind yet are left out with their pipelines, and counted in the log.
+            if t.root_uavs.iter().any(|&s| {
+                s == victory_shader::emit::SLOT_PAIR_MISSES
+                    || s == victory_shader::emit::SLOT_MEET
+                    || s == victory_shader::emit::SLOT_SAMPLED
+            }) || t.root_srvs.contains(&victory_shader::emit::SLOT_VIEW_ADDRESSES)
+            {
+                tracing::warn!(hash = %shader.hash, "TEST: a translated shader needs a slot this engine does not bind; its pipeline is left out");
+                return None;
+            }
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
