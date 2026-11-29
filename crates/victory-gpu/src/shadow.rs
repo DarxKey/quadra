@@ -942,31 +942,48 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
-/// Copies of memory (from, to, bytes: apart), on several threads if they are
-/// many.
-pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
+/// Bytes of [`copy_all`]'s piece of work for `runs` copies of `bytes` in all,
+/// or `None` to copy them on this thread: big copies in pieces of 1 MiB;
+/// many small runs (a submission's, upstream abf4fe07) in pieces of 128 KiB,
+/// once there are bytes for two pieces at least.
+fn copy_chunk(runs: usize, bytes: usize) -> Option<usize> {
     const PARALLEL_BYTES: usize = 4 << 20;
     const CHUNK_BYTES: usize = 1 << 20;
+    const MANY_RUNS: usize = 64;
+    const SMALL_CHUNK_BYTES: usize = 128 << 10;
+    if bytes > PARALLEL_BYTES {
+        Some(CHUNK_BYTES)
+    } else if runs >= MANY_RUNS && bytes > SMALL_CHUNK_BYTES {
+        Some(SMALL_CHUNK_BYTES)
+    } else {
+        None
+    }
+}
+
+/// Copies of memory (from, to, bytes: apart), on several threads if they are
+/// many ([`copy_chunk`]).
+pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes <= PARALLEL_BYTES || wide_threads() == 0 {
+    let chunk = copy_chunk(copies.len(), bytes).filter(|_| wide_threads() != 0);
+    let Some(chunk_bytes) = chunk else {
         for (src, dst, len) in copies {
             // SAFETY: the caller's ranges.
             unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
         }
         return;
-    }
-    let mut flat: Vec<(usize, usize, usize)> = Vec::with_capacity(copies.len() + bytes / CHUNK_BYTES);
-    let mut groups: Vec<std::ops::Range<usize>> = Vec::with_capacity(bytes / CHUNK_BYTES + 2);
+    };
+    let mut flat: Vec<(usize, usize, usize)> = Vec::with_capacity(copies.len() + bytes / chunk_bytes);
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::with_capacity(bytes / chunk_bytes + 2);
     let mut group_start = 0usize;
     let mut group_bytes = 0usize;
     for (src, dst, len) in copies {
         let mut at = 0usize;
         while at < len {
-            let n = (CHUNK_BYTES - group_bytes).min(len - at);
+            let n = (chunk_bytes - group_bytes).min(len - at);
             flat.push((src + at, dst + at, n));
             at += n;
             group_bytes += n;
-            if group_bytes >= CHUNK_BYTES {
+            if group_bytes >= chunk_bytes {
                 groups.push(group_start..flat.len());
                 group_start = flat.len();
                 group_bytes = 0;
@@ -6996,6 +7013,46 @@ pub(crate) fn exact_line(frames: f64) {
         asked as f64 / frames,
         made as f64 / frames
     );
+}
+
+#[cfg(test)]
+mod copy_all_tests {
+    use super::copy_chunk;
+
+    /// Many small runs go to several threads only with bytes for two pieces
+    /// of work; big copies as before.
+    #[test]
+    fn copy_chunk_needs_two_pieces() {
+        assert_eq!(copy_chunk(64, 128 << 10), None);
+        assert_eq!(copy_chunk(64, (128 << 10) + 1), Some(128 << 10));
+        assert_eq!(copy_chunk(63, (128 << 10) + 1), None);
+        assert_eq!(copy_chunk(1, 4 << 20), None);
+        assert_eq!(copy_chunk(1, (4 << 20) + 1), Some(1 << 20));
+        assert_eq!(copy_chunk(1000, (4 << 20) + 1), Some(1 << 20));
+    }
+
+    /// Pieces of work cut runs where they fall: every byte arrives.
+    #[test]
+    fn copy_all_copies_many_small_runs() {
+        let from: Vec<u8> = (0..(512usize << 10)).map(|i| (i * 7 + 3) as u8).collect();
+        let mut to = vec![0u8; from.len()];
+        let run = 4096 + 100;
+        let mut copies = Vec::new();
+        let mut at = 0;
+        while at + run <= from.len() {
+            copies.push((from.as_ptr() as usize + at, to.as_mut_ptr() as usize + at, run));
+            at += run + 4;
+        }
+        assert!(copies.len() >= 64);
+        let (count, end) = (copies.len(), at);
+        super::copy_all(copies);
+        let mut at = 0;
+        for _ in 0..count {
+            assert_eq!(&to[at..at + run], &from[at..at + run]);
+            at += run + 4;
+        }
+        assert_eq!(at, end);
+    }
 }
 
 #[cfg(test)]
