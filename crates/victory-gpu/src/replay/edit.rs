@@ -61,6 +61,88 @@ pub fn barriers_only(cmds: Vec<Cmd>) -> Vec<Cmd> {
         .collect()
 }
 
+/// The bit that names a signature's copy with records [`WIDE_STRIDE`] bytes apart
+/// (made by the player for [`merge_indirect`]).
+pub const WIDE: u32 = 1 << 31;
+/// The distance between the title's indirect records.
+pub const WIDE_STRIDE: u32 = 32;
+
+/// Measure only (`--merge-indirect`): a run of indirect commands of one record
+/// each (no count buffer), of one signature, whose arguments follow one another
+/// in one buffer at the signature's stride (or [`WIDE_STRIDE`] apart: then the
+/// signature's [`WIDE`] copy runs them), with only root constants, tables and
+/// root views set between them, becomes one indirect command of that many
+/// records. The state set between them is left out, so every record after the
+/// first runs with the first one's: the picture is wrong. What it tells is what
+/// the card spends on each command, apart from its work. `strides`: each
+/// signature's stride. How many commands that saved.
+pub fn merge_indirect(cmds: Vec<Cmd>, strides: &HashMap<u32, u32>) -> (Vec<Cmd>, u32) {
+    struct Run {
+        at_out: usize,
+        signature: u32,
+        args: u32,
+        first: u64,
+        n: u32,
+        stride: u64,
+        // The distance between records, known from the second.
+        delta: Option<u64>,
+    }
+    let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
+    let mut open: Option<Run> = None;
+    // State set since the run's last command: dropped if the next one joins.
+    let mut between: Vec<Cmd> = Vec::new();
+    let mut saved = 0;
+    let close = |out: &mut Vec<Cmd>, open: &mut Option<Run>| {
+        if let Some(r) = open.take()
+            && let Cmd::Indirect { most, signature, .. } = &mut out[r.at_out]
+        {
+            *most = r.n;
+            if r.delta.is_some_and(|d| d != r.stride) {
+                *signature |= WIDE;
+            }
+        }
+    };
+    for c in cmds {
+        match c {
+            Cmd::Indirect { signature, most: 1, args, at, count: NONE, count_at } => {
+                if let Some(r) = open.as_mut()
+                    && r.signature == signature
+                    && r.args == args
+                {
+                    let delta = r.delta.unwrap_or(at.wrapping_sub(r.first));
+                    let fits = delta == r.stride || (delta == u64::from(WIDE_STRIDE) && r.stride < delta);
+                    if fits && at == r.first + u64::from(r.n) * delta {
+                        r.delta = Some(delta);
+                        r.n += 1;
+                        between.clear();
+                        saved += 1;
+                        continue;
+                    }
+                }
+                close(&mut out, &mut open);
+                out.append(&mut between);
+                if let Some(&stride) = strides.get(&signature)
+                    && stride > 0
+                {
+                    open = Some(Run { at_out: out.len(), signature, args, first: at, n: 1, stride: u64::from(stride), delta: None });
+                }
+                out.push(Cmd::Indirect { signature, most: 1, args, at, count: NONE, count_at });
+            }
+            c @ (Cmd::Constants { .. } | Cmd::Table { .. } | Cmd::RootView { .. }) if open.is_some() => {
+                between.push(c);
+            }
+            c => {
+                close(&mut out, &mut open);
+                out.append(&mut between);
+                out.push(c);
+            }
+        }
+    }
+    close(&mut out, &mut open);
+    out.append(&mut between);
+    (out, saved)
+}
+
 /// Joins the barrier calls with no work between them into one; how many
 /// calls that saved.
 pub fn merge_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {

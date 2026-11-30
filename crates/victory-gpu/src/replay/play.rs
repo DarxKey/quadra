@@ -72,6 +72,8 @@ pub struct Options {
     pub only_buffers: Vec<String>,
     pub no_barriers: bool,
     pub merge_barriers: bool,
+    /// Measure only: runs of one-record indirect commands joined ([`edit::merge_indirect`]).
+    pub merge_indirect: bool,
     pub skip_clamps: bool,
     /// The clamps in batches (`edit::batch_clamps`); 2: carefully.
     pub batch_clamps: u32,
@@ -122,6 +124,7 @@ impl Default for Options {
             only_buffers: Vec::new(),
             no_barriers: false,
             merge_barriers: false,
+            merge_indirect: false,
             skip_clamps: false,
             batch_clamps: 0,
             skip_hash_passes: false,
@@ -147,6 +150,7 @@ impl Options {
     fn edited(&self) -> bool {
         self.no_barriers
             || self.merge_barriers
+            || self.merge_indirect
             || self.skip_clamps
             || self.batch_clamps > 0
             || self.skip_hash_passes
@@ -162,6 +166,7 @@ impl Options {
         Options {
             no_barriers: false,
             merge_barriers: false,
+            merge_indirect: false,
             skip_clamps: false,
             batch_clamps: 0,
             skip_hash_passes: false,
@@ -970,6 +975,16 @@ impl Player {
                     .CreateCommandSignature(&desc, self.roots.get(&s.root), &mut made)?
             };
             self.signatures.extend(made.map(|m| (s.id, m)));
+            // For `--merge-indirect`: the same with records 32 bytes apart, as the title lays
+            // them out ([`edit::WIDE`]).
+            if s.stride < edit::WIDE_STRIDE {
+                let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: edit::WIDE_STRIDE, ..desc };
+                let mut wide: Option<ID3D12CommandSignature> = None;
+                // SAFETY: as above.
+                if unsafe { self.device.CreateCommandSignature(&desc, self.roots.get(&s.root), &mut wide) }.is_ok() {
+                    self.signatures.extend(wide.map(|m| (s.id | edit::WIDE, m)));
+                }
+            }
         }
         for q in &self.frame.query_heaps {
             if self.queries.contains_key(&q.id) {
@@ -2129,7 +2144,8 @@ impl Player {
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
-        let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
+        let (mut skipped, mut hashed, mut uavs, mut merged, mut joined) = (0, 0, 0, 0, 0);
+        let strides: HashMap<u32, u32> = self.frame.signatures.iter().map(|s| (s.id, s.stride)).collect();
         let mut place = 0;
         let mut out = Vec::new();
         for s in &self.frame.submits {
@@ -2189,6 +2205,10 @@ impl Player {
                     (cmds, n) = edit::merge_barriers(cmds);
                     merged += n;
                 }
+                if o.merge_indirect {
+                    (cmds, n) = edit::merge_indirect(cmds, &strides);
+                    joined += n;
+                }
                 lists.push(cmds);
             }
             out.push(lists);
@@ -2220,6 +2240,14 @@ impl Player {
         if o.merge_barriers {
             report.notes.push(format!(
                 "--merge-barriers joined {merged} barrier calls to ones before them"
+            ));
+        }
+        if o.merge_indirect {
+            let mut by: Vec<(u32, u32)> = strides.iter().map(|(&id, &st)| (id, st)).collect();
+            by.sort_unstable();
+            report.notes.push(format!("--merge-indirect: signatures (id, stride): {by:?}"));
+            report.notes.push(format!(
+                "--merge-indirect joined {joined} indirect commands to ones before them (state between them left out: the picture is wrong)"
             ));
         }
         out

@@ -50,6 +50,10 @@ pub(crate) struct Replay {
     /// Join barrier calls with no work between them.
     #[arg(long)]
     merge_barriers: bool,
+    /// Measure only: runs of one-record indirect commands with arguments one after another become one
+    /// (the state set between them is left out: the picture is wrong).
+    #[arg(long)]
+    merge_indirect: bool,
     /// Leave out the argument clamps: what they bound is kept from a first run.
     #[arg(long)]
     skip_clamps: bool,
@@ -280,6 +284,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         only_buffers: r.only_buffers,
         no_barriers: r.no_barriers,
         merge_barriers: r.merge_barriers,
+        merge_indirect: r.merge_indirect,
         skip_clamps: r.skip_clamps,
         batch_clamps: r.batch_clamps,
         skip_hash_passes: r.skip_hash_passes,
