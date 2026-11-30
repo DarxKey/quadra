@@ -1810,6 +1810,41 @@ static FAULTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::A
 /// again (another thread is opening it, every view is to be opened, or its
 /// protection could not be changed).
 fn open_unlocked(block: usize) -> bool {
+    // The block's claim while it is opened ([`BUSY`]): a refresh making it
+    // read-only outside the lock (renderer port #6) is done first, and none
+    // begins meanwhile; one that claims it after finds its `OPENING` bit.
+    // (Waited for 200 microseconds at most, then the locked way, whose
+    // holder puts right what such a refresh could not do.)
+    if !claim(block) {
+        let began = std::time::Instant::now();
+        let mut tries = 0u32;
+        let got = loop {
+            if claim(block) {
+                break true;
+            }
+            tries += 1;
+            if began.elapsed().as_micros() >= 200 {
+                break false;
+            }
+            if tries < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        };
+        pg_count(PG_FAULT_WAITS, 1);
+        pg_count(PG_FAULT_WAIT_NS, began.elapsed().as_nanos() as u64);
+        if !got {
+            return false;
+        }
+    }
+    let opened = open_unlocked_claimed(block);
+    BUSY.clear(block);
+    opened
+}
+
+/// [`open_unlocked`], the block's claim held.
+fn open_unlocked_claimed(block: usize) -> bool {
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
@@ -1926,7 +1961,336 @@ fn settle(g: &mut Guards) {
 /// guards' lock, or is another view of such a block's page, and the guards'
 /// notes of it are not settled yet.
 fn unsettled(first: usize, last: usize) -> bool {
-    OPENING.any(first, last) || TOLD.any(first, last)
+    // (Or claimed: its state is being changed outside the lock, [`BUSY`].)
+    OPENING.any(first, last) || TOLD.any(first, last) || BUSY.any(first, last)
+}
+
+/// Renderer port #6 (`VICTORY_PORT_GUARD=1`, off by default; read once, and
+/// A/B-able in one run with `VICTORY_AB=<s>,VICTORY_PORT_GUARD` in builds
+/// with diagnostics): a refresh makes the blocks it guards read-only with
+/// the guards' lock let go.
+///
+/// What it was: a refresh that guards a range plans which blocks to make
+/// read-only and changes their protection, a `VirtualProtect` a run and one
+/// for each other view of their pages, all with [`GUARDS`] held. Upstream
+/// (issue 2415 of trustno1-coder/VIctory-NVIDIA) measured the lock held 5 to
+/// 6 ms a frame and waited for 18 to 37 ms a frame on an RTX 4070 Ti
+/// machine, 124 ms a frame on a six-core one. What waits is what comes
+/// between: faults that go the locked way, our own writes, the runtime's
+/// changes of mapping, other refreshes.
+///
+/// What it is with the switch: a refresh claims each block it is to change
+/// ([`BUSY`], a bit each, taken with the lock held, only tried: a block it
+/// cannot claim is left as it is, written, told so at the next asking),
+/// notes it guarded and clean ahead under the lock, lets the lock go,
+/// changes the protections, and lets the claims go. A block that could not
+/// be made read-only is put right under the lock by its next holder, with
+/// its claim held until then ([`apply_fixes`]). While a block is claimed it
+/// is told as written at every asking and not relied on as clean by anyone
+/// ([`unsettled`]); whoever changes its protection or forgets its notes
+/// waits for its claim, not for the lock: a write fault that takes no lock
+/// ([`open_unlocked`], which claims the block itself while it opens it),
+/// and under the lock [`open`], [`unguard`], the runtime's changes of
+/// mapping ([`title_memory_changed`], [`title_memory_splitting`]), memory
+/// freed or allocated and the holes looked at, putting the claimants' fixes
+/// right as they wait ([`wait_claims`]). A claimant never waits for the
+/// lock while it holds a claim, so no two wait for each other.
+///
+/// Why no write is missed: the caller of [`guard`] notes the blocks it
+/// tells as written in the journal, and copies them, only after `guard` has
+/// returned, which is after the protections are changed. A title's write
+/// before a block is read-only is in that copy; one after it faults, and
+/// the fault waits for the claim (`open_unlocked`, or `open` under the
+/// lock): the block is opened, and told as written at the next asking, only
+/// after the claim is let go. Until then nobody counts the block clean.
+///
+/// Cost: a lock taken once more per guarded run, an atomic bit set and
+/// cleared per block guarded, and a look at a word of [`BUSY`] by every
+/// opener. Faults, openers and the fixes respect claims whatever the switch
+/// says, so it may change at any present (`VICTORY_AB`); with it off no
+/// refresh claims anything, and what waits for claims finds none at the
+/// first look. The diagnostics' line "the guards' lock per frame" measures
+/// it: held and waited by line, and this port's counts.
+///
+/// Ported by hand from dyshay/VIctory-NVIDIA ca21195b (there from its
+/// VIctory-Belobug-AMD 9d723e8).
+fn port_guard() -> bool {
+    #[cfg(test)]
+    if PORT_GUARD_IN_TEST.get() {
+        return true;
+    }
+    crate::asked_for!("VICTORY_PORT_GUARD")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`port_guard`], for what this thread guards.
+    static PORT_GUARD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The blocks whose protection or notes a thread is changing without the
+/// guards' lock: a refresh guarding them ([`port_guard`]), or a write fault
+/// opening them ([`open_unlocked`]). A bit each, set by whoever changes it.
+static BUSY: Bits = Bits::new();
+
+/// Since the last line ([`guard_lock_line`]): blocks made read-only outside
+/// the lock, other views made so, nanoseconds of that (diagnostics); blocks
+/// left written because another held their claim; waits for claims with
+/// the lock held, their nanoseconds; faults' waits for claims, their
+/// nanoseconds; guards put right after ([`apply_fixes`]).
+static PORT_GUARD_COUNTS: [std::sync::atomic::AtomicU64; PG_COUNTS] = [const { std::sync::atomic::AtomicU64::new(0) }; PG_COUNTS];
+const PG_BLOCKS: usize = 0;
+const PG_ALIASES: usize = 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+const PG_NS: usize = 2;
+const PG_MISSED: usize = 3;
+const PG_WAITS: usize = 4;
+const PG_WAIT_NS: usize = 5;
+const PG_FAULT_WAITS: usize = 6;
+const PG_FAULT_WAIT_NS: usize = 7;
+const PG_FIXES: usize = 8;
+const PG_COUNTS: usize = 9;
+
+fn pg_count(what: usize, n: u64) {
+    PORT_GUARD_COUNTS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Claims `block` if nobody holds its claim ([`BUSY`]); whether it did.
+fn claim(block: usize) -> bool {
+    !BUSY.swap_on(block)
+}
+
+/// Waits, with the guards' lock held, until no block of `[first, last)` is
+/// claimed ([`BUSY`]): a refresh making it read-only outside the lock is
+/// done, and what it could not do is put right (by this, as it waits:
+/// [`apply_fixes`]); a fault opening it is done.
+fn wait_claims(g: &mut Guards, first: usize, last: usize) {
+    // (No bit past the address space's end: a write's length may be
+    // saturated, and `Bits::any` would walk to it.)
+    let last = last.min(Bits::PIECES * Bits::WORDS * 64);
+    if first >= last || !BUSY.any(first, last) {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut tries = 0u32;
+    loop {
+        apply_fixes(g);
+        if !BUSY.any(first, last) {
+            break;
+        }
+        tries += 1;
+        if tries < 64 {
+            std::hint::spin_loop();
+        } else {
+            // A `VirtualProtect` on another thread.
+            std::thread::yield_now();
+        }
+    }
+    pg_count(PG_WAITS, 1);
+    pg_count(PG_WAIT_NS, began.elapsed().as_nanos() as u64);
+}
+
+/// [`wait_claims`] of each of `blocks`.
+fn wait_claims_of(g: &mut Guards, blocks: &[usize]) {
+    for &block in blocks {
+        wait_claims(g, block, block + 1);
+    }
+}
+
+/// What a refresh planned with the guards' lock held, for [`Planned::make`]
+/// to do without it ([`port_guard`]): every block named here is claimed by
+/// it, and noted guarded (and those of `runs` clean) ahead.
+#[derive(Default)]
+struct Planned {
+    /// Blocks to make read-only, runs of them.
+    runs: Vec<(usize, usize)>,
+    /// Other views' blocks to make read-only, each with the block whose
+    /// page it shows (noted clean on the strength of it).
+    aliases: Vec<(usize, usize)>,
+    /// The claims held, of all of the above and of blocks covered
+    /// (`guard`'s guarded blocks that were not clean).
+    claims: Vec<usize>,
+}
+
+impl Planned {
+    /// Whether this holds the claim of `block`.
+    fn holds(&self, block: usize) -> bool {
+        self.runs.iter().any(|&(from, to)| (from..to).contains(&block))
+            || self.aliases.iter().any(|&(alias, _)| alias == block)
+            || self.claims.contains(&block)
+    }
+
+    /// Changes the protections planned, with the guards' lock not held, and
+    /// lets the claims go; what could not be done goes to [`FIXES`] with the
+    /// claims it concerns, which are let go when it is put right.
+    fn make(&mut self) {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+        if self.claims.is_empty() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        let mut fixes: Vec<Fix> = Vec::new();
+        for &(from, to) in &self.runs {
+            pg_count(PG_BLOCKS, (to - from) as u64);
+            if make_read_only(from, to) {
+                continue;
+            }
+            // Block by block, as `protect_here` does: those that fail are
+            // not guarded, those not there noted absent (not one question a
+            // block of a region that is not there).
+            let mut uncommitted_until = from;
+            for block in from..to {
+                if block >= uncommitted_until && make_read_only(block, block + 1) {
+                    continue;
+                }
+                if block >= uncommitted_until {
+                    uncommitted_until = uncommitted_end(block);
+                    #[cfg(feature = "diagnostics")]
+                    tally(9, 1);
+                }
+                let absent = block < uncommitted_until;
+                fixes.push(Fix::Run { block, absent, held: absent && known_holes() && placeholder(block) });
+            }
+        }
+        let mut made: Vec<(usize, bool)> = Vec::new();
+        for &(alias, primary) in &self.aliases {
+            let done = match made.iter().find(|m| m.0 == alias) {
+                Some(&(_, done)) => done,
+                None => {
+                    pg_count(PG_ALIASES, 1);
+                    let mut old = 0;
+                    #[cfg(feature = "diagnostics")]
+                    let started = std::time::Instant::now();
+                    // SAFETY: title view memory; only its protection changes.
+                    let done = unsafe { VirtualProtect((alias * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        tally(5, 1);
+                        tally(8, started.elapsed().as_nanos() as u64);
+                        tally(13, 1);
+                    }
+                    let ours = done && matches!(old, PAGE_READWRITE | PAGE_READONLY);
+                    if done && !ours {
+                        // Not for us to guard: as it was.
+                        // SAFETY: as above.
+                        unsafe { VirtualProtect((alias * BLOCK) as *const _, BLOCK, old, &mut old) };
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if ours {
+                        crate::faultbook::note(crate::faultbook::What::Alias, alias, 0, 0);
+                    }
+                    made.push((alias, ours));
+                    ours
+                }
+            };
+            if !done {
+                fixes.push(Fix::Alias { block: alias, primary });
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        pg_count(PG_NS, began.elapsed().as_nanos() as u64);
+        self.runs.clear();
+        self.aliases.clear();
+        let mut claims = std::mem::take(&mut self.claims);
+        if fixes.is_empty() {
+            for block in claims {
+                BUSY.clear(block);
+            }
+            return;
+        }
+        // The claims of what is right go now; those of what is to be put
+        // right (and of the blocks noted clean on the strength of an alias
+        // that failed) go with the fixes.
+        let kept = |block: usize| {
+            fixes.iter().any(|fix| match *fix {
+                Fix::Run { block: b, .. } => b == block,
+                Fix::Alias { block: b, primary } => b == block || primary == block,
+            })
+        };
+        claims.retain(|&block| {
+            let keep = kept(block);
+            if !keep {
+                BUSY.clear(block);
+            }
+            keep
+        });
+        {
+            let mut pending = FIXES.lock().unwrap_or_else(|e| e.into_inner());
+            pending.push((fixes, claims));
+            TO_FIX.store(pending.len(), std::sync::atomic::Ordering::SeqCst);
+        }
+        // Put right now if the lock is free; else by its next holder, or by
+        // whoever waits for these claims holding it.
+        let g = match GUARDS.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut g) = g {
+            settle(&mut g);
+            apply_fixes(&mut g);
+        }
+    }
+}
+
+/// What a refresh could not do outside the guards' lock ([`Planned::make`]),
+/// for the lock's next holder to note.
+enum Fix {
+    /// A block of a run that is not read-only: not there (`absent`; in a
+    /// placeholder, `held`), or not ours to guard.
+    Run { block: usize, absent: bool, held: bool },
+    /// Another view's block that is not read-only, and the block noted
+    /// clean on the strength of it.
+    Alias { block: usize, primary: usize },
+}
+
+/// Those not put right yet, with the claims they hold, and how many.
+static FIXES: Mutex<Vec<(Vec<Fix>, Vec<usize>)>> = Mutex::new(Vec::new());
+static TO_FIX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Notes what refreshes could not do outside the lock ([`FIXES`]), as
+/// `protect_here` and `protect_alias` note it under the lock, and lets their
+/// claims go. Done by whoever holds the lock: at its taking ([`guards`]),
+/// waiting for claims ([`wait_claims`]), by the refresh itself if it can.
+fn apply_fixes(g: &mut Guards) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if TO_FIX.load(SeqCst) == 0 {
+        return;
+    }
+    let pending = {
+        let mut pending = FIXES.lock().unwrap_or_else(|e| e.into_inner());
+        TO_FIX.store(0, SeqCst);
+        std::mem::take(&mut *pending)
+    };
+    for (fixes, claims) in pending {
+        pg_count(PG_FIXES, fixes.len() as u64);
+        for fix in fixes {
+            match fix {
+                Fix::Run { block, absent, held } => {
+                    g.protected.remove(block);
+                    g.clean.remove(block);
+                    PUBLISHED.clear(block);
+                    PROTECTED.clear(block);
+                    if absent {
+                        g.absent.insert(block);
+                        if held {
+                            g.held.insert(block);
+                        }
+                    }
+                }
+                Fix::Alias { block, primary } => {
+                    g.protected.remove(block);
+                    PROTECTED.clear(block);
+                    g.clean.remove(primary);
+                    PUBLISHED.clear(primary);
+                }
+            }
+        }
+        for block in claims {
+            BUSY.clear(block);
+        }
+    }
 }
 
 /// How much was put into a block beside its guard since it was last told as
@@ -2086,6 +2450,9 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         return;
     }
     let mut g = guards();
+    // (A refresh that found a hole there outside the lock notes it first,
+    // renderer port #6: not after this.)
+    wait_claims(&mut g, at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
         g.held.remove(block);
@@ -2118,6 +2485,7 @@ pub(crate) fn look_at_holes() {
             // (Or unmapped memory was mapped since the part was taken: told
             // already, and forgotten.)
             let mut g = guards();
+            wait_claims(&mut g, block, block + 1);
             if g.held.remove(block) {
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
@@ -2170,7 +2538,8 @@ pub(crate) fn asks() -> [u64; 14] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
+#[track_caller]
+fn guards_timed() -> GuardsHeld {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -2501,16 +2870,136 @@ fn guards_contended() -> std::sync::MutexGuard<'static, Guards> {
 }
 
 /// The guards' lock, with what faults opened without it settled first
-/// ([`settle`]).
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
+/// ([`settle`]), and what refreshes could not guard outside it put right
+/// ([`apply_fixes`]). With diagnostics, how long it was waited for and held
+/// is counted by the line of the call ([`LOCK_SITES`]).
+#[track_caller]
+fn guards() -> GuardsHeld {
+    #[cfg(feature = "diagnostics")]
+    let (site, began) = (std::panic::Location::caller().line(), std::time::Instant::now());
     let mut g = match GUARDS.try_lock() {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => waited(3, guards_contended),
     };
+    #[cfg(feature = "diagnostics")]
+    let since = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let site = lock_site(site, since.duration_since(began));
     settle(&mut g);
-    g
+    apply_fixes(&mut g);
+    GuardsHeld {
+        g,
+        #[cfg(feature = "diagnostics")]
+        site,
+        #[cfg(feature = "diagnostics")]
+        since,
+    }
+}
+
+/// The guards' lock as [`guards`] gives it.
+struct GuardsHeld {
+    g: std::sync::MutexGuard<'static, Guards>,
+    #[cfg(feature = "diagnostics")]
+    site: usize,
+    #[cfg(feature = "diagnostics")]
+    since: std::time::Instant,
+}
+
+impl std::ops::Deref for GuardsHeld {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        &self.g
+    }
+}
+
+impl std::ops::DerefMut for GuardsHeld {
+    fn deref_mut(&mut self) -> &mut Guards {
+        &mut self.g
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for GuardsHeld {
+    fn drop(&mut self) {
+        LOCK_SITES[self.site][3].fetch_add(self.since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Diagnostics, since the last line: the guards' lock by the line of
+/// `watch.rs` that took it (the line, 0 for none yet; takings; nanoseconds
+/// waiting for it; nanoseconds holding it). The last place takes the lines
+/// that find no other.
+#[cfg(feature = "diagnostics")]
+static LOCK_SITES: [[std::sync::atomic::AtomicU64; 4]; 48] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 48];
+
+/// The place of `line` in [`LOCK_SITES`], a taking and its wait counted.
+#[cfg(feature = "diagnostics")]
+fn lock_site(line: u32, waited: std::time::Duration) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let line = u64::from(line);
+    let n = LOCK_SITES.len();
+    let mut at = line as usize % (n - 1);
+    let mut place = n - 1;
+    for _ in 0..n - 1 {
+        let there = LOCK_SITES[at][0].load(Relaxed);
+        let mine = there == line
+            || there == 0 && LOCK_SITES[at][0].compare_exchange(0, line, Relaxed, Relaxed).map_or_else(|l| l == line, |_| true);
+        if mine {
+            place = at;
+            break;
+        }
+        at = (at + 1) % (n - 1);
+    }
+    LOCK_SITES[place][1].fetch_add(1, Relaxed);
+    LOCK_SITES[place][2].fetch_add(waited.as_nanos() as u64, Relaxed);
+    place
+}
+
+/// The guards' lock per frame since the last line, for the log: in all,
+/// and by the lines that waited for it longest ([`LOCK_SITES`]); and what
+/// renderer port #6 ([`port_guard`]) did ([`PORT_GUARD_COUNTS`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guard_lock_line(frames: f64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let frames = frames.max(1.0);
+    let mut sites: Vec<(u64, u64, u64, u64)> = LOCK_SITES
+        .iter()
+        .map(|s| (s[0].load(Relaxed), s[1].swap(0, Relaxed), s[2].swap(0, Relaxed), s[3].swap(0, Relaxed)))
+        .filter(|s| s.1 != 0)
+        .collect();
+    let (taken, waited, held) = sites.iter().fold((0, 0, 0), |(n, w, h), s| (n + s.1, w + s.2, h + s.3));
+    sites.sort_by_key(|s| std::cmp::Reverse(s.2.max(s.3)));
+    let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    let by: Vec<String> = sites
+        .iter()
+        .take(8)
+        .map(|&(line, n, w, h)| format!("{line} {:.0}x {:.2}/{:.2}", n as f64 / frames, ms(w), ms(h)))
+        .collect();
+    let c: [u64; PG_COUNTS] = std::array::from_fn(|i| PORT_GUARD_COUNTS[i].swap(0, Relaxed));
+    let per = |i: usize| c[i] as f64 / frames;
+    format!(
+        "taken {:.0}, waited {:.2} ms, held {:.2} ms; by line of watch.rs (takings, ms waited/held): {}; renderer port 6 \
+         (VICTORY_PORT_GUARD, {} now): blocks made read-only outside the lock {:.0} and other views {:.0} in {:.2} ms, \
+         blocks left written for want of their claim {:.1}, waits for claims holding the lock {:.1} ({:.3} ms), \
+         faults' waits for claims {:.1} ({:.3} ms), guards put right after {:.1}",
+        taken as f64 / frames,
+        ms(waited),
+        ms(held),
+        by.join(", "),
+        if port_guard() { "on" } else { "off" },
+        per(PG_BLOCKS),
+        per(PG_ALIASES),
+        ms(c[PG_NS]),
+        per(PG_MISSED),
+        per(PG_WAITS),
+        ms(c[PG_WAIT_NS]),
+        per(PG_FAULT_WAITS),
+        ms(c[PG_FAULT_WAIT_NS]),
+        per(PG_FIXES),
+    )
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -2776,27 +3265,44 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // clean.
     let mut written = Vec::new();
     for word in first / 64..last.div_ceil(64) {
-        let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
+        // (Claimed by another, [`BUSY`]: told as written, left as it is.)
+        let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word))
+            & !OPENING.word(word)
+            & !TOLD.word(word)
+            & !BUSY.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    // Renderer port #6: the protections are planned with the lock held and
+    // changed with it let go ([`Planned::make`]).
+    let port = port_guard();
+    let mut planned = Planned::default();
+    let take = |g: &mut Guards, from: usize, to: usize, planned: &mut Planned| {
+        if port {
+            plan_protect(g, from, to, planned);
+        } else {
+            protect(g, from, to);
+        }
+    };
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
         {
-            protect(&mut g, from, to);
+            take(&mut g, from, to, &mut planned);
             run = None;
             // Faults of the title's wait for the lock: each block is done on
             // its own, and looked at anew below.
             drop(g);
+            planned.make();
             g = guards_timed();
         }
         // Opened by a fault that took no lock, or another view of such a
         // block's page, and not settled yet: told as written, and left as it
-        // is (`OPENING`).
+        // is (`OPENING`). (Or claimed by another, or by this for the run
+        // before.)
         if unsettled(block, block + 1) {
             if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to);
+                take(&mut g, from, to, &mut planned);
             }
             continue;
         }
@@ -2809,24 +3315,37 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // because one could not be made so. (Or clean, and bytes were put
             // in beside the guard: it stays.)
             if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to);
+                take(&mut g, from, to, &mut planned);
             }
             if g.clean.contains(block) {
                 continue;
             }
-            if cover(&mut g, block, block + 1) {
-                g.clean.insert(block);
+            if !port {
+                if cover(&mut g, block, block + 1) {
+                    g.clean.insert(block);
+                }
+            } else if claim(block) {
+                // Its claim while its other views are made read-only and it
+                // is noted clean on the strength of that.
+                planned.claims.push(block);
+                if !unsettled_but_claimed(block) && cover_planned(&mut g, block, block + 1, &mut planned) {
+                    g.clean.insert(block);
+                }
+            } else {
+                // Another changes it: left as it is, written.
+                pg_count(PG_MISSED, 1);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
-            protect(&mut g, from, to);
+            take(&mut g, from, to, &mut planned);
         }
     }
     if let Some((from, to)) = run {
-        protect(&mut g, from, to);
+        take(&mut g, from, to, &mut planned);
     }
     drop(g);
+    planned.make();
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     Some(written)
@@ -2946,6 +3465,13 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     if OPENING.any(block, block + 1) {
         return false;
     }
+    // Claimed ([`BUSY`]): a refresh that guards outside the lock (renderer
+    // port #6, on for its thread when the switch changes at a present) may
+    // have noted it guarded ahead of its protection, which may fail; or a
+    // fault is about to open it. Not to be counted on.
+    if BUSY.any(block, block + 1) {
+        return false;
+    }
     if g.protected.contains(block) {
         return true;
     }
@@ -2999,35 +3525,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    let set = |from: usize, to: usize| {
-        let mut old = 0;
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        // SAFETY: title view memory; only its protection changes.
-        let mut done = unsafe {
-            VirtualProtect(
-                (from * BLOCK) as *const _,
-                (to - from) * BLOCK,
-                PAGE_READONLY,
-                &mut old,
-            ) != 0
-        };
-        if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
-            // What is there is not for us to guard (code, or memory the
-            // title protects itself): as it was.
-            // SAFETY: as above.
-            unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
-            done = false;
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            tally(5, (to - from) as u64);
-            tally(8, started.elapsed().as_nanos() as u64);
-            tally(13, 1);
-        }
-        done
-    };
+    let set = make_read_only;
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
@@ -3072,6 +3570,174 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     }
 }
 
+/// Makes blocks `[from, to)` read-only; whether it did (not if what is there
+/// is not for us to guard, which keeps its protection, or is not there).
+fn make_read_only(from: usize, to: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let mut old = 0;
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    // SAFETY: title view memory; only its protection changes.
+    let mut done = unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old) != 0 };
+    if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        // What is there is not for us to guard (code, or memory the
+        // title protects itself): as it was.
+        // SAFETY: as above.
+        unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
+        done = false;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        tally(5, (to - from) as u64);
+        tally(8, started.elapsed().as_nanos() as u64);
+        tally(13, 1);
+    }
+    done
+}
+
+/// Renderer port #6's [`protect`] ([`port_guard`]): blocks `[from, to)` are
+/// claimed where they can be (a block whose claim another holds is left as
+/// it is, written), noted guarded and clean ahead, and their other views
+/// covered ([`cover_planned`]), all planned for [`Planned::make`], which
+/// changes the protections with the lock let go.
+fn plan_protect(g: &mut Guards, from: usize, to: usize, planned: &mut Planned) {
+    let mut start = None;
+    for block in from..=to {
+        let got = block < to && {
+            let got = claim(block);
+            // (A fault that opened it took its claim before its bits: seen
+            // here once the claim is had.)
+            if got && unsettled_but_claimed(block) {
+                BUSY.clear(block);
+                false
+            } else {
+                got
+            }
+        };
+        if got {
+            planned.claims.push(block);
+            start.get_or_insert(block);
+            continue;
+        }
+        if block < to {
+            pg_count(PG_MISSED, 1);
+        }
+        if let Some(s) = start.take() {
+            plan_run(g, s, block, planned);
+        }
+    }
+}
+
+/// Whether `block`, which this thread has just claimed, is being opened by
+/// a fault or told as written by one ([`unsettled`] but for the claim).
+fn unsettled_but_claimed(block: usize) -> bool {
+    OPENING.any(block, block + 1) || TOLD.any(block, block + 1)
+}
+
+/// [`plan_protect`] of a run of blocks claimed: as [`protect_here`] and
+/// [`cover`] under the lock, but for the changes of protection.
+fn plan_run(g: &mut Guards, from: usize, to: usize, planned: &mut Planned) {
+    #[cfg(feature = "diagnostics")]
+    crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
+    // Ahead of the protection (`PROTECTED`), and noted ahead: until the
+    // claims are let go nobody relies on the notes (`unsettled`), and a
+    // write before the protection is copied after it, by the caller.
+    (from..to).for_each(|block| PROTECTED.set(block));
+    // Views in the runtime's books alone ([`use_soft_views`]) are guarded
+    // there, as in `protect_here`.
+    let soft = soft_runs(from * BLOCK, (to - from) * BLOCK);
+    let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
+    let mut piece: Option<(usize, usize)> = None;
+    for block in from..to {
+        g.protected.insert(block);
+        g.clean.insert(block);
+        if in_books(block) {
+            SOFT_GUARDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(p) = piece.take() {
+                planned.runs.push(p);
+            }
+            continue;
+        }
+        piece = Some((piece.map_or(block, |p| p.0), block + 1));
+    }
+    if let Some(p) = piece {
+        planned.runs.push(p);
+    }
+    cover_planned(g, from, to, planned);
+}
+
+/// [`cover`] with renderer port #6: the other views' blocks are claimed and
+/// planned ([`protect_alias_planned`]); one whose claim another holds is not
+/// covered.
+fn cover_planned(g: &mut Guards, from: usize, to: usize, planned: &mut Planned) -> bool {
+    let mut all = true;
+    for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
+        let block = page / BLOCK;
+        if !g.protected.contains(block) {
+            continue; // not there, or not ours to guard
+        }
+        #[cfg(feature = "diagnostics")]
+        ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        g.alias(block);
+        let mut covered = true;
+        for other in others {
+            covered &= protect_alias_planned(g, other / BLOCK, block, planned);
+        }
+        if !covered {
+            all = false;
+            g.clean.remove(block);
+        }
+    }
+    all
+}
+
+/// [`protect_alias`] with renderer port #6: planned for [`Planned::make`],
+/// the block claimed and noted guarded ahead; `primary`, the block whose
+/// cover it is. Whether it is (or is to be) read-only.
+fn protect_alias_planned(g: &mut Guards, block: usize, primary: usize, planned: &mut Planned) -> bool {
+    g.alias(block);
+    // (After its `ALIASED` bit, as in `protect_alias`.) Being opened:
+    // writable, whatever the notes say.
+    if OPENING.any(block, block + 1) {
+        return false;
+    }
+    // Another's to change now (being made read-only outside the lock, which
+    // may fail, or opened): not to be counted on.
+    if BUSY.any(block, block + 1) && !planned.holds(block) {
+        pg_count(PG_MISSED, 1);
+        return false;
+    }
+    if g.protected.contains(block) {
+        return true;
+    }
+    if g.left_alone(block) {
+        return false;
+    }
+    if soft_block(block) {
+        PROTECTED.set(block);
+        g.protected.insert(block);
+        SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    if g.rests(block, rest()) {
+        return false;
+    }
+    if !claim(block) {
+        pg_count(PG_MISSED, 1);
+        return false;
+    }
+    if OPENING.any(block, block + 1) {
+        BUSY.clear(block);
+        return false;
+    }
+    planned.claims.push(block);
+    // Ahead of the protection.
+    PROTECTED.set(block);
+    g.protected.insert(block);
+    planned.aliases.push((block, primary));
+    true
+}
+
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
 fn uncommitted_end(block: usize) -> usize {
     use windows_sys::Win32::System::Memory::{
@@ -3099,6 +3765,9 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     if first >= last {
         return 0;
     }
+    // What a refresh is making read-only outside the lock is done first
+    // (renderer port #6), and its notes are right.
+    wait_claims(g, first, last);
     let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
     let here = blocks.len();
     let aliased: Vec<usize> = g.aliased.range(first..last).collect();
@@ -3130,6 +3799,9 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // (Other views' blocks a refresh is making read-only outside the lock:
+    // after it, renderer port #6.)
+    wait_claims_of(g, blocks);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
@@ -3339,6 +4011,9 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         return;
     }
     let mut g = guards();
+    // (After a refresh making them read-only outside the lock, renderer
+    // port #6.)
+    wait_claims_of(&mut g, &others.iter().map(|&other| other / BLOCK).collect::<Vec<_>>());
     // (The view itself too: the part that stays is read-only until then. And
     // all of them told as written before the first is writable.)
     for &other in &others {
@@ -3618,6 +4293,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
     if noted >= end {
         return;
     }
+    // (A refresh's notes of it outside the lock first, renderer port #6.)
+    wait_claims(&mut g, first, end);
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
         g.absent.remove(block);
@@ -3656,7 +4333,8 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
+#[track_caller]
+fn title_memory_changed(at: usize, len: usize) -> GuardsHeld {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -3666,6 +4344,10 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    // A refresh making blocks of it read-only outside the lock is done first
+    // (renderer port #6): its protection must not land on what is mapped
+    // there next, nor its notes outlive this.
+    wait_claims(&mut g, range.start, range.end);
     // Nothing of the range is known any more: told as written at the next
     // asking anyway. (A bit left would keep a hole mapped there from being
     // known by its bits.)
@@ -5752,14 +6434,14 @@ mod many_askers_tests {
     /// again between.
     #[test]
     fn no_write_to_views_is_lost_between_askers() {
-        writes_to_views_are_not_lost::<1>(0, 0);
+        writes_to_views_are_not_lost::<1>(0, 0, 0);
     }
 
     /// The same with blocks that rest after a write ([`super::rest`]).
     #[test]
     fn no_write_to_resting_views_is_lost_between_askers() {
-        writes_to_views_are_not_lost::<1>(50, 0);
-        writes_to_views_are_not_lost::<3>(50, 0);
+        writes_to_views_are_not_lost::<1>(50, 0, 0);
+        writes_to_views_are_not_lost::<3>(50, 0, 0);
     }
 
     /// The same of pages shown at three addresses, each of which has copies
@@ -5769,7 +6451,7 @@ mod many_askers_tests {
     /// for one address only, `VICTORY_VIEW_GUARD=0`.)
     #[test]
     fn no_write_through_another_view_is_lost_between_askers() {
-        writes_to_views_are_not_lost::<3>(0, 0);
+        writes_to_views_are_not_lost::<3>(0, 0, 0);
     }
 
     /// The same with write faults that take no lock (`VICTORY_FAULT_UNLOCKED`):
@@ -5779,16 +6461,177 @@ mod many_askers_tests {
     fn no_write_is_lost_when_faults_take_no_lock() {
         const ALL: u32 = u32::MAX;
         const HALF: u32 = 0x5555_5555;
-        writes_to_views_are_not_lost::<1>(0, ALL);
-        writes_to_views_are_not_lost::<3>(0, ALL);
-        writes_to_views_are_not_lost::<3>(0, HALF);
-        writes_to_views_are_not_lost::<1>(50, HALF);
-        writes_to_views_are_not_lost::<3>(50, ALL);
+        writes_to_views_are_not_lost::<1>(0, ALL, 0);
+        writes_to_views_are_not_lost::<3>(0, ALL, 0);
+        writes_to_views_are_not_lost::<3>(0, HALF, 0);
+        writes_to_views_are_not_lost::<1>(50, HALF, 0);
+        writes_to_views_are_not_lost::<3>(50, ALL, 0);
+    }
+
+    /// The same with renderer port #6 (`VICTORY_PORT_GUARD`): refreshes make
+    /// blocks read-only with the guards' lock let go, beside write faults
+    /// that take no lock and faults that take it, our own writes, and a view
+    /// that comes and goes (changes of mapping); on every thread, and on half
+    /// of them (the switch changes at a present in an A/B run).
+    #[test]
+    fn no_write_is_lost_when_refreshes_guard_outside_the_lock() {
+        const ALL: u32 = u32::MAX;
+        const HALF: u32 = 0x5555_5555;
+        let count = |what: usize| super::PORT_GUARD_COUNTS[what].load(std::sync::atomic::Ordering::Relaxed);
+        let before = [super::PG_BLOCKS, super::PG_ALIASES].map(count);
+        let mut views = Vec::new();
+        views.extend(writes_to_views_are_not_lost::<1>(0, ALL, ALL));
+        views.extend(writes_to_views_are_not_lost::<3>(0, ALL, ALL));
+        views.extend(writes_to_views_are_not_lost::<3>(0, HALF, HALF));
+        views.extend(writes_to_views_are_not_lost::<3>(0, 0, ALL));
+        views.extend(writes_to_views_are_not_lost::<1>(50, ALL, HALF));
+        views.extend(writes_to_views_are_not_lost::<3>(50, HALF, ALL));
+        let after = [super::PG_BLOCKS, super::PG_ALIASES].map(count);
+        assert!(after[0] > before[0], "no block was made read-only outside the lock");
+        assert!(after[1] > before[1], "no other view was made read-only outside the lock");
+        // (Its own views only: other tests' faults beside it claim theirs.)
+        for view in views {
+            assert!(!super::BUSY.any(view / PAGE, view / PAGE + 12), "a claim was left");
+        }
+    }
+
+    /// Asks about `[at, end)` until its blocks are read-only (some 200 ms at
+    /// most); the last answer's number. Tests here run beside others that
+    /// map, unmap and change mappings at addresses used again, which may
+    /// keep a block of ours open for a moment (a change of mapping not yet
+    /// done there, `Guards::changing`).
+    fn ask_until_guarded(at: usize, end: usize) -> u64 {
+        let mut now = 0;
+        for _ in 0..200 {
+            now = writes(at, end, true).expect("a view").0;
+            if (at..end).step_by(PAGE).all(|block| !super::writable(block)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        now
+    }
+
+    /// Two views of one section, two blocks each, guarded once: the first and
+    /// the section's handle.
+    fn two_views() -> (usize, usize) {
+        // SAFETY: views of a section of our own, which stay.
+        unsafe {
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (2 * PAGE) as u32, std::ptr::null());
+            crate::title_memory_section(section as usize, (2 * PAGE) as u64, true);
+            let mut at = 0;
+            for _ in 0..2 {
+                let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * PAGE).Value as usize;
+                assert!(view != 0 && view.is_multiple_of(PAGE));
+                super::title_memory_remapped(view, 2 * PAGE);
+                crate::title_memory_view(view, 2 * PAGE, section as usize, 0);
+                if at == 0 {
+                    at = view;
+                }
+            }
+            (at, section as usize)
+        }
+    }
+
+    /// A block whose claim another holds (a refresh changing it outside the
+    /// lock, or a fault opening it) is neither made read-only nor noted clean
+    /// by a refresh, with renderer port #6 or without: it is told as written,
+    /// and guarded at the first asking after its claim is let go. No claim is
+    /// left behind, and no protection is changed twice.
+    #[test]
+    fn a_claimed_block_is_told_as_written_and_left_alone() {
+        for port in [true, false] {
+            super::PORT_GUARD_IN_TEST.set(port);
+            let (at, _) = two_views();
+            let end = at + 2 * PAGE;
+            let block = at / PAGE;
+            let first = ask_until_guarded(at, end);
+            assert!(!super::writable(at) && !super::writable(at + PAGE), "guarded");
+            // SAFETY: the view; the write faults and opens the block.
+            unsafe { (at as *mut u64).write_volatile(7) };
+            assert!(super::writable(at));
+            assert!(super::claim(block));
+            let (second, written) = writes(at, end, true).expect("a view");
+            let number = written.iter().find(|w| w.0 == block).map_or(0, |w| w.1);
+            assert!(number > first, "port {port}: the claimed block is told as written");
+            assert!(super::writable(at), "port {port}: and left as it is");
+            assert!(!super::guards().protected.contains(block), "port {port}: not noted guarded");
+            assert!(!super::published(at, at + PAGE));
+            super::BUSY.clear(block);
+            let (third, written) = writes(at, end, true).expect("a view");
+            assert!(written.iter().find(|w| w.0 == block).map_or(0, |w| w.1) > first);
+            let third = third.max(ask_until_guarded(at, end));
+            assert!(!super::writable(at), "port {port}: guarded once the claim is let go");
+            let (_, written) = writes(at, end, true).expect("a view");
+            assert!(written.iter().find(|w| w.0 == block).map_or(0, |w| w.1) <= third, "port {port}: clean now");
+            assert!(super::published(at, end));
+            let _ = second;
+            assert!(!super::BUSY.any(block, block + 2));
+            super::title_memory_unmapping(at, 2 * PAGE);
+        }
+        super::PORT_GUARD_IN_TEST.set(false);
+    }
+
+    /// What changes a guarded block's protection or forgets its notes waits
+    /// for the block's claim, not for the guards' lock alone: our own write
+    /// ([`super::writing`]), the runtime's change of mapping
+    /// ([`super::title_memory_remapped`], [`super::title_memory_unmapping`]),
+    /// and a title's write that faults, the locked way and not. Each is done
+    /// only after the claim is let go, and leaves the block writable.
+    #[test]
+    fn openers_and_remaps_wait_for_a_claim() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        type Opener = fn(usize);
+        let openers: [(&str, Opener); 5] = [
+            ("writing", |at| super::writing(at, 8)),
+            ("remapped", |at| super::title_memory_remapped(at, PAGE)),
+            ("unmapping", |at| {
+                super::title_memory_unmapping(at, PAGE);
+                // (Mapped again at once, as the runtime does in a change: a
+                // new view is read-write.)
+                super::title_memory_remapped(at, PAGE);
+                let mut old = 0;
+                // SAFETY: the view.
+                unsafe { VirtualProtect(at as *const _, PAGE, PAGE_READWRITE, &mut old) };
+            }),
+            // SAFETY (both): the view; the write faults.
+            ("fault", |at| unsafe { (at as *mut u64).write_volatile(1) }),
+            ("fault without the lock", |at| {
+                super::UNLOCKED_IN_TEST.set(true);
+                unsafe { (at as *mut u64).write_volatile(2) };
+                super::UNLOCKED_IN_TEST.set(false);
+            }),
+        ];
+        for (what, opener) in openers {
+            let (at, _) = two_views();
+            let block = at / PAGE;
+            ask_until_guarded(at, at + 2 * PAGE);
+            assert!(!super::writable(at), "{what}: guarded");
+            assert!(super::claim(block));
+            let released = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let released = &released;
+                let opening = s.spawn(move || {
+                    opener(at);
+                    released.load(Ordering::SeqCst)
+                });
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                released.store(true, Ordering::SeqCst);
+                super::BUSY.clear(block);
+                assert!(opening.join().expect("the opener"), "{what}: done before the claim was let go");
+            });
+            assert!(super::writable(at), "{what}: open");
+            assert!(!super::guards().protected.contains(block), "{what}: not noted guarded");
+            super::title_memory_unmapping(at, 2 * PAGE);
+        }
     }
 
     /// `unlocked`: a bit for each writing thread whose faults take no lock;
-    /// the one that maps a view and writes it has the top bit.
-    fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, unlocked: u32) {
+    /// the one that maps a view and writes it has the top bit. `port`: the
+    /// same for the threads whose refreshes guard outside the lock (renderer
+    /// port #6, [`super::port_guard`]). The views it asked about.
+    fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, unlocked: u32, port: u32) -> Vec<usize> {
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -5820,6 +6663,7 @@ mod many_askers_tests {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::UNLOCKED_IN_TEST.set(unlocked >> 31 != 0);
+                    super::PORT_GUARD_IN_TEST.set(port >> 31 != 0);
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
                         let (page, asked) = (round * 5 % PAGES, round % VIEWS);
@@ -5851,6 +6695,7 @@ mod many_askers_tests {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::UNLOCKED_IN_TEST.set(unlocked >> t & 1 != 0);
+                    super::PORT_GUARD_IN_TEST.set(port >> t & 1 != 0);
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
                     let mut next = |n: usize| {
@@ -5936,6 +6781,7 @@ mod many_askers_tests {
         assert!(title_beside.into_inner() > 0, "nothing of the title's was put in beside the guards");
         // (The view stays: at its address other tests' memory would be told
         // of these writes.)
+        all.to_vec()
     }
 
     /// A range of a placeholder with views in it is known whole, its holes
@@ -5943,6 +6789,12 @@ mod many_askers_tests {
     /// allocated there. A hole that is no placeholder's is asked about.
     #[test]
     fn holes_are_known_until_the_runtime_tells() {
+        holes_known();
+    }
+
+    /// [`holes_are_known_until_the_runtime_tells`]; the placeholder's
+    /// address (eight blocks).
+    fn holes_known() -> usize {
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const BLOCKS: usize = 8;
         // SAFETY (all): a placeholder and a section of our own, which stay.
@@ -6020,6 +6872,7 @@ mod many_askers_tests {
         assert!(!super::published(at, end), "block 0 stays asked about");
         assert!(super::published(at + PAGE, end), "the others are as they were");
         super::title_memory_unmapping(at, BLOCKS * PAGE);
+        at
     }
 
     /// Pages mapped into a placeholder, written and unmapped again, each by a
@@ -6028,6 +6881,19 @@ mod many_askers_tests {
     /// whoever asks after it, and blocks are known by their bits meanwhile.
     #[test]
     fn no_mapping_is_lost_between_askers() {
+        mappings_are_not_lost(false);
+    }
+
+    /// The same with renderer port #6: refreshes guard outside the lock while
+    /// the runtime maps and unmaps (the askers all, the mappers every other).
+    #[test]
+    fn no_mapping_is_lost_when_refreshes_guard_outside_the_lock() {
+        let at = mappings_are_not_lost(true);
+        assert!(!super::BUSY.any(at / PAGE, at / PAGE + 12), "a claim was left");
+    }
+
+    /// The placeholder's address (twelve blocks).
+    fn mappings_are_not_lost(port: bool) -> usize {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const BLOCKS: usize = 12;
@@ -6057,6 +6923,7 @@ mod many_askers_tests {
                 .map(|t| {
                     let number = &number;
                     s.spawn(move || {
+                        super::PORT_GUARD_IN_TEST.set(port && t % 2 == 0);
                         for round in 0..120 {
                             let block = t * 3 + round % 3;
                             let to = at + block * PAGE;
@@ -6095,6 +6962,7 @@ mod many_askers_tests {
             for t in 0..3usize {
                 let (stop, by_bits) = (&stop, &by_bits);
                 s.spawn(move || {
+                    super::PORT_GUARD_IN_TEST.set(port);
                     let mut k = t;
                     while !stop.load(Ordering::Relaxed) {
                         k = (k * 5 + 3) % 64;
@@ -6113,6 +6981,7 @@ mod many_askers_tests {
         writes(at, end, true).expect("a view");
         assert!(super::published(at, end));
         super::title_memory_unmapping(at, BLOCKS * PAGE);
+        at
     }
 
     /// The two tests around, with write faults that take no lock.
@@ -6128,6 +6997,29 @@ mod many_askers_tests {
     /// or forgets it.
     #[test]
     fn bits_go_with_the_guard() {
+        bits_go();
+    }
+
+    /// The two tests around with renderer port #6: holes in a range found
+    /// outside the guards' lock, noted by the lock's next holder
+    /// ([`super::apply_fixes`]).
+    #[test]
+    fn bits_and_holes_when_refreshes_guard_outside_the_lock() {
+        super::PORT_GUARD_IN_TEST.set(true);
+        let fixes = super::PORT_GUARD_COUNTS[super::PG_FIXES].load(std::sync::atomic::Ordering::Relaxed);
+        let bits = bits_go();
+        let holes = holes_known();
+        assert!(
+            super::PORT_GUARD_COUNTS[super::PG_FIXES].load(std::sync::atomic::Ordering::Relaxed) > fixes,
+            "no hole was put right"
+        );
+        super::PORT_GUARD_IN_TEST.set(false);
+        assert!(!super::BUSY.any(bits / PAGE, bits / PAGE + 2), "a claim was left");
+        assert!(!super::BUSY.any(holes / PAGE, holes / PAGE + 8), "a claim was left");
+    }
+
+    /// [`bits_go_with_the_guard`]; the view's address (two blocks).
+    fn bits_go() -> usize {
         // SAFETY: a view of a section of our own, which stays.
         let at = unsafe {
             let section =
@@ -6158,6 +7050,7 @@ mod many_askers_tests {
             assert!(super::published(at + PAGE, end), "{i}: the other block");
         }
         super::title_memory_unmapping(at, 2 * PAGE);
+        at
     }
 
     /// A range's bits are all of its blocks', whatever lies beside them.
