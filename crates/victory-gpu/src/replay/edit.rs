@@ -61,6 +61,30 @@ pub fn no_barriers_at_all(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
     (out, n)
 }
 
+/// Measure only: with `copies`, drops the transitions into or out of a copy
+/// state and the unordered-access barriers; without, the other transitions.
+/// How many barriers.
+pub fn no_transitions_of(cmds: Vec<Cmd>, copies: bool) -> (Vec<Cmd>, u32) {
+    let mut dropped = 0;
+    let out = cmds
+        .into_iter()
+        .filter_map(|c| match c {
+            Cmd::Barriers { mut all } => {
+                let n = all.len();
+                all.retain(|b| match b {
+                    Barrier::Transition { before, after, .. } => ((before | after) & 0xC00 != 0) != copies,
+                    Barrier::Uav { .. } => !copies,
+                    _ => true,
+                });
+                dropped += (n - all.len()) as u32;
+                (!all.is_empty()).then_some(Cmd::Barriers { all })
+            }
+            c => Some(c),
+        })
+        .collect();
+    (out, dropped)
+}
+
 /// Barriers only: what a list left out still does to the states of
 /// resources.
 pub fn barriers_only(cmds: Vec<Cmd>) -> Vec<Cmd> {

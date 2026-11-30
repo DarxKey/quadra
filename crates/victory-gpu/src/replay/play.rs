@@ -2206,7 +2206,12 @@ impl Player {
                     (cmds, n) = edit::no_uav_barriers(cmds);
                     uavs += n;
                 }
-                if o.no_transitions {
+                if o.no_transitions
+                    && let Ok(v) = std::env::var("VICTORY_REPLAY_TRANSITIONS")
+                {
+                    (cmds, n) = edit::no_transitions_of(cmds, v == "copies");
+                    dropped_all += n;
+                } else if o.no_transitions {
                     (cmds, n) = edit::no_barriers_at_all(cmds);
                     dropped_all += n;
                 }
