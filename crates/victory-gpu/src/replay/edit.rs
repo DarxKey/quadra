@@ -53,6 +53,14 @@ pub fn no_uav_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
     (out, dropped)
 }
 
+/// Measure only: drops every barrier call, transitions too; how many.
+pub fn no_barriers_at_all(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
+    let before = cmds.len();
+    let out: Vec<Cmd> = cmds.into_iter().filter(|c| !matches!(c, Cmd::Barriers { .. })).collect();
+    let n = (before - out.len()) as u32;
+    (out, n)
+}
+
 /// Barriers only: what a list left out still does to the states of
 /// resources.
 pub fn barriers_only(cmds: Vec<Cmd>) -> Vec<Cmd> {

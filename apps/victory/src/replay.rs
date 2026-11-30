@@ -47,6 +47,9 @@ pub(crate) struct Replay {
     /// Leave out unordered-access barriers.
     #[arg(long)]
     no_barriers: bool,
+    /// Measure only: no barrier calls at all, transitions too (the picture can be wrong).
+    #[arg(long)]
+    no_transitions: bool,
     /// Join barrier calls with no work between them.
     #[arg(long)]
     merge_barriers: bool,
@@ -283,6 +286,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         },
         only_buffers: r.only_buffers,
         no_barriers: r.no_barriers,
+        no_transitions: r.no_transitions,
         merge_barriers: r.merge_barriers,
         merge_indirect: r.merge_indirect,
         skip_clamps: r.skip_clamps,

@@ -72,6 +72,8 @@ pub struct Options {
     pub only_buffers: Vec<String>,
     pub no_barriers: bool,
     pub merge_barriers: bool,
+    /// Measure only: no barrier calls at all ([`edit::no_barriers_at_all`]).
+    pub no_transitions: bool,
     /// Measure only: runs of one-record indirect commands joined ([`edit::merge_indirect`]).
     pub merge_indirect: bool,
     pub skip_clamps: bool,
@@ -123,6 +125,7 @@ impl Default for Options {
             buffers: Buffers::AsRecorded,
             only_buffers: Vec::new(),
             no_barriers: false,
+            no_transitions: false,
             merge_barriers: false,
             merge_indirect: false,
             skip_clamps: false,
@@ -149,6 +152,7 @@ impl Default for Options {
 impl Options {
     fn edited(&self) -> bool {
         self.no_barriers
+            || self.no_transitions
             || self.merge_barriers
             || self.merge_indirect
             || self.skip_clamps
@@ -165,6 +169,7 @@ impl Options {
     fn plain(&self) -> Options {
         Options {
             no_barriers: false,
+            no_transitions: false,
             merge_barriers: false,
             merge_indirect: false,
             skip_clamps: false,
@@ -2144,7 +2149,7 @@ impl Player {
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
-        let (mut skipped, mut hashed, mut uavs, mut merged, mut joined) = (0, 0, 0, 0, 0);
+        let (mut skipped, mut hashed, mut uavs, mut merged, mut joined, mut dropped_all) = (0, 0, 0, 0, 0, 0);
         let strides: HashMap<u32, u32> = self.frame.signatures.iter().map(|s| (s.id, s.stride)).collect();
         let mut place = 0;
         let mut out = Vec::new();
@@ -2201,6 +2206,10 @@ impl Player {
                     (cmds, n) = edit::no_uav_barriers(cmds);
                     uavs += n;
                 }
+                if o.no_transitions {
+                    (cmds, n) = edit::no_barriers_at_all(cmds);
+                    dropped_all += n;
+                }
                 if o.merge_barriers {
                     (cmds, n) = edit::merge_barriers(cmds);
                     merged += n;
@@ -2235,6 +2244,11 @@ impl Player {
         if o.no_barriers {
             report.notes.push(format!(
                 "--no-barriers left out {uavs} unordered-access barriers"
+            ));
+        }
+        if o.no_transitions {
+            report.notes.push(format!(
+                "--no-transitions left out {dropped_all} barrier calls, transitions too (the picture can be wrong)"
             ));
         }
         if o.merge_barriers {
