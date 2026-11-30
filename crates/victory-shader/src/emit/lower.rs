@@ -13934,24 +13934,30 @@ impl<'a> Lower<'a> {
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
         // computation had no value, was zero in every lane that way).
-        // shortcut: only with `VICTORY_STRICT_JOINS` set (the offline pack
-        // listing sets it to count them): 40 programs that translate today
-        // stop by name with it (vehicle paint pixel shaders at "the first
-        // half of an interpolation", foliage mesh shaders); until those are
-        // lowered they keep drawing with that zero.
+        // Such a join is marked read too, so that what has a DXIL form comes in as itself: a
+        // console lane mask carried through two joins in a row, the number its lanes' ballot
+        // is (the fog's light loop, `2561af9577c47289`, walked its light words from the
+        // console EXEC of the loop's head; brought in as zero on the back edge, the count
+        // never moved and every console wave ran to the loop limit, 4,096 rounds: 50 of the
+        // 75 ms of a smoky bar's frame, 30 Nov 2026).
+        // shortcut: a join marked only this way whose incoming value has no DXIL form still
+        // takes zero, as before, unless `VICTORY_STRICT_JOINS` is set (the offline pack
+        // listing sets it to count them): 40 programs that translate today stop by name
+        // then (vehicle paint pixel shaders at "the first half of an interpolation", foliage
+        // mesh shaders); until those are lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
-        let mut work: Vec<Value> = if strict {
-            self.read_phis.iter().copied().collect()
-        } else {
-            Vec::new()
-        };
+        let mut soft: HashSet<Value> = HashSet::new();
+        let mut work: Vec<Value> = self.read_phis.iter().copied().collect();
         while let Some(v) = work.pop() {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
             for &a in &p.blocks[b].phis[i].args {
                 if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                    if !strict {
+                        soft.insert(a);
+                    }
                     work.push(a);
                 }
             }
@@ -13986,12 +13992,14 @@ impl<'a> Lower<'a> {
                         self.vals.insert(arg, val);
                     }
                 }
-                let x = match (self.vals.get(&arg).copied(), bit) {
-                    (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
+                // A join read only by another join (`soft`) whose incoming value has no DXIL
+                // form takes zero, as before such joins were marked read.
+                let x: Result<_, Stop> = match (self.vals.get(&arg).copied(), bit) {
+                    (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => Ok(x),
                     (Some(Val::Missing(_)) | None, false)
                         if numbers && self.dead(arg, &mut Vec::new()) =>
                     {
-                        self.s.m.i32(0)
+                        Ok(self.s.m.i32(0))
                     }
                     // A lane mask joined with numbers (a traversal that keeps its lanes' masks on
                     // a stack with its node numbers): the mask comes as the number it is, the
@@ -14001,10 +14009,7 @@ impl<'a> Lower<'a> {
                             && self.mask_data == MaskData::Console
                             && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
                     {
-                        match self.mask_dword(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
-                        }
+                        self.mask_dword(arg).map_err(|why| Stop::Retry(phi.value, why))
                     }
                     // SCC of a mask operation ("some lane is left") joined with a scalar test:
                     // the compiler branches around code that sets SCC and tests SCC after it,
@@ -14022,27 +14027,33 @@ impl<'a> Lower<'a> {
                             && matches!(st.exits[q], LaneExit::Branch { when, .. }
                                 if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
                         if per_lane {
-                            for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
-                                need(other);
+                            if !soft.contains(&phi.value) {
+                                for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
+                                    need(other);
+                                }
                             }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
-                        }
-                        match self.scc_some(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(Stop::Retry(phi.value, LANE_MASK))
+                        } else {
+                            self.scc_some(arg).map_err(|why| Stop::Retry(phi.value, why))
                         }
                     }
                     (Some(Val::Bit(_)), false) if self.read_phis.contains(&phi.value) => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"))
                     }
                     (Some(Val::Missing(why)), _) if self.read_phis.contains(&phi.value) => {
-                        return Err(Stop::Retry(phi.value, why));
+                        Err(Stop::Retry(phi.value, why))
                     }
                     _ if self.read_phis.contains(&phi.value) => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        Err(Stop::Retry(phi.value, "a join of mismatched values"))
                     }
-                    _ if bit => self.s.m.bool(false),
-                    _ => self.s.m.i32(0),
+                    _ if bit => Ok(self.s.m.bool(false)),
+                    _ => Ok(self.s.m.i32(0)),
+                };
+                let x = match x {
+                    Ok(x) => x,
+                    Err(_) if soft.contains(&phi.value) && bit => self.s.m.bool(false),
+                    Err(_) if soft.contains(&phi.value) => self.s.m.i32(0),
+                    Err(e) => return Err(e),
                 };
                 incoming.push((x, qb));
             }
