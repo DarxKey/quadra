@@ -8426,7 +8426,7 @@ impl HostList {
         args.1 += 1;
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
-        let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+        let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { crate::indirect::readable_state() };
         Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
     }
 
@@ -8437,7 +8437,7 @@ impl HostList {
         let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
-            .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
+            .map(|b| transition(b, crate::indirect::readable_state(), D3D12_RESOURCE_STATE_COMMON))
             .collect();
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
@@ -8462,7 +8462,7 @@ impl HostList {
         }
         let barrier = transition(
             scratch,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            crate::indirect::readable_state(),
             D3D12_RESOURCE_STATE_COMMON,
         );
         // SAFETY: an open list and a live buffer this recording left in
@@ -8477,7 +8477,7 @@ impl HostList {
     /// leaves it in when it closes or replaces it ([`HostList::indirect_common`]).
     pub(crate) fn indirect_state(&self, scratch: &ID3D12Resource) -> D3D12_RESOURCE_STATES {
         if self.deferred().indirect_readable == scratch.as_raw() as usize {
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+            crate::indirect::readable_state()
         } else {
             D3D12_RESOURCE_STATE_COMMON
         }

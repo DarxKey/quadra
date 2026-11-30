@@ -64,7 +64,7 @@ pub fn no_barriers_at_all(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
 /// Measure only: with `copies`, drops the transitions into or out of a copy
 /// state and the unordered-access barriers; without, the other transitions.
 /// How many barriers.
-pub fn no_transitions_of(cmds: Vec<Cmd>, copies: bool) -> (Vec<Cmd>, u32) {
+pub fn no_transitions_of(cmds: Vec<Cmd>, copies: bool, mask: i32) -> (Vec<Cmd>, u32) {
     let mut dropped = 0;
     let out = cmds
         .into_iter()
@@ -72,6 +72,8 @@ pub fn no_transitions_of(cmds: Vec<Cmd>, copies: bool) -> (Vec<Cmd>, u32) {
             Cmd::Barriers { mut all } => {
                 let n = all.len();
                 all.retain(|b| match b {
+                    Barrier::Transition { before, after, .. } if mask != 0 => (before | after) & mask == 0,
+                    Barrier::Uav { .. } if mask != 0 => true,
                     Barrier::Transition { before, after, .. } => ((before | after) & 0xC00 != 0) != copies,
                     Barrier::Uav { .. } => !copies,
                     _ => true,
@@ -83,6 +85,51 @@ pub fn no_transitions_of(cmds: Vec<Cmd>, copies: bool) -> (Vec<Cmd>, u32) {
         })
         .collect();
     (out, dropped)
+}
+
+/// Measure only: the clamps' moves of their scratch buffers into and out of
+/// indirect arguments left out. `legacy`: an unordered-access barrier on
+/// everything in their place (not allowed by the API: a measure of what the
+/// waits cost without the moves); otherwise, after the clamp, a global
+/// enhanced barrier from compute writes to indirect-argument reads, and
+/// before it nothing more than the unordered-access barrier already there.
+/// How many moves.
+pub fn precise_clamps(cmds: Vec<Cmd>, legacy: bool) -> (Vec<Cmd>, u32) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut moved = 0;
+    let mut out = Vec::with_capacity(cmds.len());
+    for c in cmds {
+        let Cmd::Barriers { mut all } = c else {
+            out.push(c);
+            continue;
+        };
+        let n = all.len();
+        let mut to_arguments = false;
+        all.retain(|b| match b {
+            Barrier::Transition { before, after, .. } if (before | after) & INDIRECT_ARGUMENT != 0 => {
+                to_arguments |= after & INDIRECT_ARGUMENT != 0;
+                false
+            }
+            _ => true,
+        });
+        let gone = (n - all.len()) as u32;
+        moved += gone;
+        if gone > 0 && legacy && !all.iter().any(|b| matches!(b, Barrier::Uav { res: 0, .. })) {
+            all.push(Barrier::Uav { flags: 0, res: 0 });
+        }
+        if !all.is_empty() {
+            out.push(Cmd::Barriers { all });
+        }
+        if gone > 0 && !legacy && to_arguments {
+            out.push(Cmd::Sync {
+                sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+                sync_after: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
+                access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                access_after: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32,
+            });
+        }
+    }
+    (out, moved)
 }
 
 /// Barriers only: what a list left out still does to the states of

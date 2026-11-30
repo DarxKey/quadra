@@ -2208,8 +2208,15 @@ impl Player {
                 }
                 if o.no_transitions
                     && let Ok(v) = std::env::var("VICTORY_REPLAY_TRANSITIONS")
+                    && v.starts_with("precise")
                 {
-                    (cmds, n) = edit::no_transitions_of(cmds, v == "copies");
+                    (cmds, n) = edit::precise_clamps(cmds, v == "precise-legacy");
+                    dropped_all += n;
+                } else if o.no_transitions
+                    && let Ok(v) = std::env::var("VICTORY_REPLAY_TRANSITIONS")
+                {
+                    let mask = v.strip_prefix("mask:").and_then(|m| i32::from_str_radix(m.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                    (cmds, n) = edit::no_transitions_of(cmds, v == "copies", mask);
                     dropped_all += n;
                 } else if o.no_transitions {
                     (cmds, n) = edit::no_barriers_at_all(cmds);
@@ -2651,7 +2658,7 @@ impl Player {
                 // SAFETY: as above.
                 unsafe { list.EndQuery(*heap, D3D12_QUERY_TYPE_TIMESTAMP, **next) };
                 let category = match c {
-                    Cmd::Barriers { .. } | Cmd::GlobalSync {} => "barriers",
+                    Cmd::Barriers { .. } | Cmd::GlobalSync {} | Cmd::Sync { .. } => "barriers",
                     Cmd::Dispatch { .. } if clamps.contains(&bound) => "argument clamps (ours)",
                     Cmd::Dispatch { .. } if compares.contains(&bound) => {
                         "hash and compare passes (ours)"
@@ -2879,6 +2886,21 @@ impl Player {
                     barriers(l, &all);
                 }
                 Cmd::GlobalSync {} => self.wait_for_all(l),
+                Cmd::Sync { sync_before, sync_after, access_before, access_after } => {
+                    if let Ok(list) = l.cast::<ID3D12GraphicsCommandList7>() {
+                        let all = [D3D12_GLOBAL_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC(*sync_before as i32),
+                            SyncAfter: D3D12_BARRIER_SYNC(*sync_after as i32),
+                            AccessBefore: D3D12_BARRIER_ACCESS(*access_before as i32),
+                            AccessAfter: D3D12_BARRIER_ACCESS(*access_after as i32),
+                        }];
+                        list.Barrier(&[D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_GLOBAL,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+                        }]);
+                    }
+                }
                 Cmd::Heaps { heaps } => {
                     let all: Vec<Option<ID3D12DescriptorHeap>> = heaps
                         .iter()

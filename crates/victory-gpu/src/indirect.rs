@@ -445,8 +445,8 @@ fn clamp_into(
 }
 
 /// Records the clamp into `dst`, which is in state `before` (common, or
-/// indirect arguments after an earlier clamp into it), and leaves `dst` in
-/// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
+/// [`readable_state`] after an earlier clamp into it), and leaves `dst` in
+/// [`readable_state`]. `ahead`: the records are a window clamped ahead of
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
 #[allow(clippy::too_many_arguments)]
@@ -518,22 +518,13 @@ fn record_clamp_as(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
-    let first = [
-        uav_barrier(),
-        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-    ];
-    let second = [
-        uav_barrier(),
-        transition(
-            dst,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        ),
-    ];
+    let (first, second) = clamp_barriers(dst, before);
     let skip = usize::from(!waits);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        if first.len() > skip {
+            l.ResourceBarrier(&first[skip..]);
+        }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -544,7 +535,9 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        if second.len() > skip {
+            l.ResourceBarrier(&second[skip..]);
+        }
     }
     true
 }
@@ -611,6 +604,44 @@ pub(crate) fn open_batch(
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
+}
+
+/// The state a clamp leaves its scratch buffer in: indirect arguments, or
+/// with `VICTORY_CLAMP_WAIT=uav` unordered access, with only a wait for
+/// every shader write after the clamp. The API asks for the move to
+/// indirect arguments before an execution reads the records; on NVIDIA the
+/// move (and the enhanced barrier from compute writes to indirect reads)
+/// costs about 3 ms of card time a frame in the street (203 clamp passes),
+/// the wait alone almost nothing, with the same picture on the replay bench.
+/// Off by default: outside what the API promises.
+pub(crate) fn readable_state() -> D3D12_RESOURCE_STATES {
+    static STATE: std::sync::OnceLock<D3D12_RESOURCE_STATES> = std::sync::OnceLock::new();
+    *STATE.get_or_init(|| {
+        if std::env::var("VICTORY_CLAMP_WAIT").is_ok_and(|v| v == "uav") {
+            tracing::info!("VICTORY_CLAMP_WAIT=uav: clamped records are read in unordered access, after a wait");
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        }
+    })
+}
+
+/// The barriers around a clamp into `dst`, in state `before`: before it, a
+/// wait for every earlier shader write and the move to unordered access;
+/// after it, the move to [`readable_state`], or only a wait if that is
+/// unordered access.
+fn clamp_barriers(dst: &ID3D12Resource, before: D3D12_RESOURCE_STATES) -> (Vec<D3D12_RESOURCE_BARRIER>, Vec<D3D12_RESOURCE_BARRIER>) {
+    let mut first = vec![uav_barrier()];
+    if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+        first.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    }
+    let readable = readable_state();
+    let second = if readable == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+        vec![uav_barrier()]
+    } else {
+        vec![uav_barrier(), transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, readable)]
+    };
+    (first, second)
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {

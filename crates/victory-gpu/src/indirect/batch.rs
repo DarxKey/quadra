@@ -14,8 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
-use crate::host::transition;
+use super::{Clamp, clamp_barriers};
 
 /// The jobs of one pass.
 pub(crate) const JOBS: u32 = 256;
@@ -260,7 +259,7 @@ impl Table {
 }
 
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
-/// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
+/// which is in state `before` and left in [`super::readable_state`]: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
 pub(super) fn record(
@@ -271,18 +270,11 @@ pub(super) fn record(
     sources: [u64; SOURCES],
     jobs: u64,
 ) {
-    let after = transition(
-        dst,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-    );
+    let (first, after) = clamp_barriers(dst, before);
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        l.ResourceBarrier(&first);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -294,6 +286,6 @@ pub(super) fn record(
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
-        l.ResourceBarrier(&[after]);
+        l.ResourceBarrier(&after);
     }
 }

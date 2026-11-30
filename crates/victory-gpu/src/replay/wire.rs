@@ -375,12 +375,13 @@ wire_enum! {
         33 DepthBounds { min: f32, max: f32 },
         34 GlobalSync {},
         35 ClearUavFloat { heap: u32, index: u32, view: Slot, color: [f32; 4], rects: Vec<[i32; 4]> },
+        36 Sync { sync_before: u32, sync_after: u32, access_before: u32, access_after: u32 },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 35;
+const LAST_CMD: u8 = 36;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -413,7 +414,7 @@ impl Cmd {
     }
 
     pub fn is_barrier(&self) -> bool {
-        matches!(self, Cmd::Barriers { .. } | Cmd::GlobalSync {})
+        matches!(self, Cmd::Barriers { .. } | Cmd::GlobalSync {} | Cmd::Sync { .. })
     }
 
     /// Whether it runs the pipeline bound.
@@ -829,6 +830,12 @@ pub(crate) mod tests {
                 view: view(),
                 color: [0.0, 1.0, 0.5, -0.25],
                 rects,
+            },
+            Cmd::Sync {
+                sync_before: 1,
+                sync_after: 2,
+                access_before: 3,
+                access_after: 4,
             },
         ]
     }
