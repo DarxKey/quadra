@@ -94,6 +94,12 @@ pub(crate) enum C {
     /// store to buffers, not given to shaders as written, and their bytes.
     GpuWritesLeftOut,
     GpuWritesLeftOutBytes,
+    /// Batches of clamps opened (`VICTORY_INDIRECT_BATCH`), executions placed
+    /// in one past writes of shaders (level 3), and batches those writes
+    /// ended.
+    ClampBatchPasses,
+    ClampBatchKept,
+    ClampBatchMet,
     /// Waits for memory values looked at (`list::ValueWait::met`) and the
     /// nanoseconds the looks took, on every thread.
     WaitChecks,
@@ -1258,6 +1264,12 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::PaceUs as usize]),
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
+    );
+    tracing::info!(
+        "batches of clamps per frame: {:.1} passes; {:.1} executions kept in one past shader writes,          {:.1} batches ended by writes to their records",
+        c[C::ClampBatchPasses as usize],
+        c[C::ClampBatchKept as usize],
+        c[C::ClampBatchMet as usize],
     );
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));

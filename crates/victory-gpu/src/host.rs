@@ -1273,6 +1273,42 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
+/// Where the shaders a list recorded may write, for the batches of clamps
+/// (`VICTORY_INDIRECT_BATCH=3`, `crate::draw`): a batch stays open past such
+/// shaders while none of them may write the record an execution reads.
+///
+/// The ranges are the title addresses of buffer views declared written
+/// (`Shadow::shader_writes`, before any of its shortcuts); the flag is a
+/// shader that may store where no declared view says (through a view it picks
+/// from the heap, or by raw address).
+#[derive(Default)]
+pub(crate) struct ClampWrites {
+    /// Declared since the last draw or dispatch was bound or recorded.
+    pending: (Vec<(u64, u64)>, bool),
+    /// A draw or dispatch is bound and not recorded yet.
+    bound: bool,
+    /// What the last one bound declared (what an execution joined to it,
+    /// which binds nothing, writes too).
+    last: (Vec<(u64, u64)>, bool),
+    /// All of it since the open batch's pass.
+    since: (Vec<(u64, u64)>, bool),
+}
+
+impl ClampWrites {
+    fn add(to: &mut (Vec<(u64, u64)>, bool), from: &(Vec<(u64, u64)>, bool)) {
+        to.1 |= from.1;
+        for &r in &from.0 {
+            if !to.0.contains(&r) {
+                to.0.push(r);
+            }
+        }
+    }
+
+    fn meet(of: &(Vec<(u64, u64)>, bool), at: u64, end: u64) -> bool {
+        of.1 || of.0.iter().any(|&(a, b)| a < end && at < b)
+    }
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
@@ -1315,6 +1351,9 @@ pub(crate) struct HostList {
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    /// Where shaders recorded since the open batch of clamps may write
+    /// (`VICTORY_INDIRECT_BATCH=3`, [`ClampWrites`]).
+    clamp_writes: Mutex<ClampWrites>,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -4799,6 +4838,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
+                clamp_writes: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
@@ -7548,6 +7588,67 @@ impl HostList {
     }
 
     /// The list's run of indirect executions ([`crate::indirect::merge`]).
+    fn clamp_writes(&self) -> std::sync::MutexGuard<'_, ClampWrites> {
+        self.clamp_writes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A draw or dispatch is being bound: what is declared from here on is its
+    /// own ([`ClampWrites`]); what was declared before it (by other work of
+    /// the list) counts against the open batch.
+    pub(crate) fn clamp_writes_bind(&self) {
+        let mut w = self.clamp_writes();
+        let w = &mut *w;
+        let pending = std::mem::take(&mut w.pending);
+        ClampWrites::add(&mut w.since, &pending);
+        w.bound = true;
+    }
+
+    /// Shaders may write `len` bytes at title address `at`.
+    pub(crate) fn clamp_writes_range(&self, at: u64, len: u64) {
+        let mut w = self.clamp_writes();
+        let r = (at, at.saturating_add(len));
+        if !w.pending.0.contains(&r) {
+            w.pending.0.push(r);
+        }
+    }
+
+    /// The one being bound may write where no declared view says.
+    pub(crate) fn clamp_writes_anywhere(&self) {
+        self.clamp_writes().pending.1 = true;
+    }
+
+    /// A draw or dispatch was recorded: what it may write counts against the
+    /// open batch.
+    pub(crate) fn clamp_writes_recorded(&self) {
+        let mut w = self.clamp_writes();
+        let w = &mut *w;
+        if std::mem::take(&mut w.bound) {
+            w.last = std::mem::take(&mut w.pending);
+        } else {
+            // Joined to the last one bound: the same views.
+            let pending = std::mem::take(&mut w.pending);
+            ClampWrites::add(&mut w.since, &pending);
+        }
+        let last = w.last.clone();
+        ClampWrites::add(&mut w.since, &last);
+    }
+
+    /// A batch's pass was recorded: what was written before it is there for
+    /// it.
+    pub(crate) fn clamp_writes_opened(&self) {
+        let mut w = self.clamp_writes();
+        w.since = Default::default();
+        w.pending = Default::default();
+    }
+
+    /// Whether what was recorded since the open batch's pass may write any of
+    /// the `len` bytes at title address `at`.
+    pub(crate) fn clamp_writes_meet(&self, at: u64, len: u64) -> bool {
+        let w = self.clamp_writes();
+        let end = at.saturating_add(len);
+        ClampWrites::meet(&w.since, at, end) || ClampWrites::meet(&w.pending, at, end)
+    }
+
     pub(crate) fn indirect_run(
         &self,
     ) -> std::sync::MutexGuard<'_, Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>> {

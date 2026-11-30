@@ -494,8 +494,18 @@ fn batches() -> u8 {
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
+        Ok("3") => 3,
         _ => 1,
     })
+}
+
+/// `VICTORY_INDIRECT_BATCH=3`: as 2, and the batch also stays open past draws
+/// and dispatches that store and past the title's waits, as long as none of
+/// what they may write since the batch's pass is the record an execution
+/// reads ([`crate::host::ClampWrites`]): writes there end it, as do shaders
+/// that may store where no declared view says.
+pub(crate) fn clamp_writes_tracked() -> bool {
+    batches() == 3
 }
 
 /// The records clamped by the pass opened last ([`batches`]).
@@ -2115,8 +2125,20 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        let tracked = clamp_writes_tracked();
+        if tracked {
+            list.clamp_writes_bind();
+        }
         for stage in &p.stages {
             let t = stage.translated();
+            if tracked
+                && t.stores
+                && (t.stores_by_address
+                    || crate::pipeline::is_builder(self.pipeline as This)
+                    || crate::picked::may_pick(&stage.shader, &t.picks))
+            {
+                list.clamp_writes_anywhere();
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
@@ -3960,7 +3982,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
-        self.buffers_written();
+        self.buffers_written(list);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
@@ -4577,7 +4599,7 @@ impl State {
                     }
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                    self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -5071,7 +5093,7 @@ impl State {
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5254,7 +5276,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5268,16 +5290,30 @@ impl State {
 impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
-    fn buffers_written(&mut self) {
+    fn buffers_written(&mut self, list: &HostList) {
+        if clamp_writes_tracked() {
+            list.clamp_writes_recorded();
+        }
         match &mut self.batch {
-            Some(batch) if batches() == 2 => batch.wrote = true,
+            Some(batch) if batches() >= 2 => batch.wrote = true,
             batch => *batch = None,
         }
     }
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
-    fn drew(&mut self, p: Option<&HostPipeline>) {
+    fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
+        if clamp_writes_tracked() {
+            list.clamp_writes_recorded();
+            if let Some(p) = p {
+                if let Some(batch) = &mut self.batch
+                    && p.stages.iter().any(|stage| stage.translated().stores)
+                {
+                    batch.wrote = true;
+                }
+                return;
+            }
+        }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
@@ -5293,7 +5329,7 @@ impl State {
     pub(crate) fn synced(&mut self) {
         self.targets_ready = 0;
         self.depth_ready = (0, 0);
-        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+        if self.batch.as_ref().is_some_and(|b| b.wrote) && !clamp_writes_tracked() {
             self.batch = None;
         }
     }
@@ -5321,10 +5357,23 @@ impl State {
         if kind != DISPATCH {
             self.synced();
         }
+        // What was written since the pass may be this record.
+        if clamp_writes_tracked()
+            && self.batch.as_ref().is_some_and(|b| b.wrote)
+            && list.clamp_writes_meet(arguments, u64::from(SLOT))
+        {
+            self.batch = None;
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::ClampBatchMet, 1);
+        }
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
+            #[cfg(feature = "diagnostics")]
+            if b.wrote {
+                crate::copystat::add(crate::copystat::C::ClampBatchKept, 1);
+            }
             return Some((b.scratch.clone(), at, SLOT, false));
         }
         self.batch = None;
@@ -5334,6 +5383,11 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
+        if clamp_writes_tracked() {
+            list.clamp_writes_opened();
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ClampBatchPasses, 1);
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at, SLOT, true))
     }
@@ -5627,9 +5681,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == DISPATCH {
-            self.buffers_written();
+            self.buffers_written(list);
         } else {
-            self.drew(Some(p));
+            self.drew(list, Some(p));
         }
         // The stand-in for reflections after the program that gives rays
         // that found nothing the sky (`crate::ambient`, `Role::Miss`): the

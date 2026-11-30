@@ -112,6 +112,22 @@ pub(crate) fn picks(shader: &Arc<crate::pipeline::Shader>, known: &AtomicU8) -> 
     }
 }
 
+/// Whether `shader` may store through a view it picks: yes until its trace
+/// says no (asked here if it was not), whether or not the writes are looked
+/// for ([`on`]).
+pub(crate) fn may_pick(shader: &Arc<crate::pipeline::Shader>, known: &AtomicU8) -> bool {
+    match known.load(Relaxed) {
+        NO => false,
+        UNKNOWN => {
+            if known.compare_exchange(UNKNOWN, ASKED, Relaxed, Relaxed).is_ok() {
+                ask(shader.clone());
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 fn ask(shader: Arc<crate::pipeline::Shader>) {
     use std::sync::mpsc::{Sender, channel};
     static ASKS: OnceLock<Mutex<Sender<Arc<crate::pipeline::Shader>>>> = OnceLock::new();

@@ -4289,6 +4289,10 @@ impl Shadow {
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
+        // Before any shortcut: the batches of clamps go by all of it.
+        if crate::draw::clamp_writes_tracked() {
+            list.clamp_writes_range(address, len);
+        }
         if self.place.is_some() {
             return;
         }
