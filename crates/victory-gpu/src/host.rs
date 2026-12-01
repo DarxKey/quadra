@@ -9598,7 +9598,7 @@ impl Batch {
         let found = front_spans(self.touches.drain(..));
         let spans: Vec<_> = found
             .into_iter()
-            .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
+            .filter_map(|(key, from, to)| Some((&self.spans.get(*self.spans_at.get(&key)?)?.0, from, to)))
             .collect();
         self.front = true;
         for (shadow, from, to) in &spans {
