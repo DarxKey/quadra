@@ -1351,10 +1351,7 @@ fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, writt
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, written_in(&j, first, last)))
+    ahead_holds(&j.ahead, first, last).then(|| (j.ahead_asked, written_in(&j, first, last)))
 }
 
 /// The pages of `[first, last)` written since tracking began, with the
@@ -1377,14 +1374,14 @@ fn written_in(j: &Journal, first: usize, last: usize) -> Vec<(usize, u64)> {
 /// binary search, not a walk of every range a submission refreshes.
 fn ahead_normalize(ahead: &mut Vec<(usize, usize)>) {
     ahead.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ahead.len());
-    for &(a, b) in ahead.iter() {
-        match out.last_mut() {
-            Some((_, e)) if a <= *e => *e = (*e).max(b),
-            _ => out.push((a, b)),
+    ahead.dedup_by(|next, previous| {
+        if next.0 <= previous.1 {
+            previous.1 = previous.1.max(next.1);
+            true
+        } else {
+            false
         }
-    }
-    *ahead = out;
+    });
 }
 
 /// Whether `ahead` (in order, one range of those that touch) holds
@@ -1514,7 +1511,7 @@ pub(crate) fn nothing_new_with(
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    if !known && !ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_holds(ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
@@ -1539,7 +1536,7 @@ pub(crate) fn nothing_new_single(
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    if !known && !journal().ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_holds(&journal().ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
@@ -5012,6 +5009,18 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn ahead_ranges_join_overlaps_and_keep_gaps() {
+        let mut ranges = vec![(20, 22), (8, 12), (3, 5), (5, 8), (5, 6), (16, 19), (10, 13)];
+        ahead_normalize(&mut ranges);
+        assert_eq!(ranges, [(3, 13), (16, 19), (20, 22)]);
+        assert!(ahead_holds(&ranges, 4, 13));
+        assert!(ahead_holds(&ranges, 16, 19));
+        assert!(!ahead_holds(&ranges, 4, 14));
+        assert!(!ahead_holds(&ranges, 0, 3));
+        assert!(!ahead_holds(&ranges, 18, 21));
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
