@@ -111,6 +111,10 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// `frame + 1` of the last blind hash that found no change (0: none): a
+    /// texture named by several submissions of a frame is hashed blind once
+    /// in it ([`blind_once`]; foxhound PR #287).
+    blind_frame: u64,
     /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
     /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
     /// of that asking and what it found, how many askings in a row found it
@@ -157,6 +161,14 @@ const HOT_FRAMES: u64 = 64;
 /// the start (the six-star screen of the first seconds, which the hash
 /// never caught changing). `VICTORY_TEXTURE_HOT=0`: every eighth frame
 /// only, as before.
+/// Whether an unwritten guarded texture is hashed blind at most once a
+/// frame (foxhound PR #287, leixner). `VICTORY_BLIND_ONCE=0`: at every check
+/// of the frame while it is hot or on its turn, as before.
+fn blind_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BLIND_ONCE").is_none_or(|v| v != "0"))
+}
+
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
@@ -1574,6 +1586,7 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        let mut guard_frame = 0u64;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
@@ -1600,13 +1613,23 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if !exact && unwritten && !turn && !hot {
+            guard_frame = frame;
+            let hashed_this_frame = blind_once() && last.blind_frame == frame.saturating_add(1);
+            if !exact && unwritten && (hashed_this_frame || (!turn && !hot)) {
                 return 0;
             }
             blind = unwritten;
         }
         // A change the guard did not see: hashed at every check for a while.
+        let note_blind_unchanged = |last: &mut Last| {
+            if blind {
+                last.blind_frame = guard_frame.saturating_add(1);
+            }
+        };
         let found_blind = |last: &mut Last| {
+            if blind {
+                last.blind_frame = 0;
+            }
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
@@ -1690,6 +1713,7 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
+                    note_blind_unchanged(last);
                     return size;
                 }
                 last.hash = Some(hash);
@@ -1707,6 +1731,7 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
+            note_blind_unchanged(last);
             return size;
         }
         last.hash = Some(hash);
