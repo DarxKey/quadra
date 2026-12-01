@@ -47,6 +47,10 @@ impl Span {
     /// The span ends here.
     #[inline(always)]
     pub fn end(self) {}
+
+    /// The span ends with two numeric measurements.
+    #[inline(always)]
+    pub fn end_with(self, _a: u64, _b: u64) {}
 }
 
 /// A span named `name`.

@@ -9550,11 +9550,13 @@ impl Batch {
     /// Brings `[from, to)` of a copy up to date, timed.
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
         let started = std::time::Instant::now();
-        let _one = crate::timeline::span("a copy's refresh");
-        let copied = shadow.update(from, to - from);
+        let refresh = crate::timeline::span("a copy's refresh");
+        let requested = to - from;
+        let copied = shadow.update(from, requested);
         let us = started.elapsed().as_micros() as u64;
+        refresh.end_with(requested as u64, copied as u64);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::range(from, to - from, us, 0);
+        crate::copystat::range(from, requested, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }

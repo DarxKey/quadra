@@ -186,7 +186,7 @@ impl Span {
     /// The span ends here and another begins.
     #[inline(always)]
     pub fn next(&mut self, name: &'static str) {
-        self.close();
+        self.close(0, 0);
         (self.name, self.began) = (name, if on() { ticks() } else { 0 });
     }
 
@@ -194,12 +194,18 @@ impl Span {
     #[inline(always)]
     pub fn end(self) {}
 
-    fn close(&mut self) {
+    /// Ends the span with two numeric measurements in the trace arguments.
+    #[inline(always)]
+    pub fn end_with(mut self, a: u64, b: u64) {
+        self.close(a, b);
+    }
+
+    fn close(&mut self, a: u64, b: u64) {
         let began = std::mem::take(&mut self.began);
         if began != 0 {
             let now = ticks();
             if micros(now - began) >= SHORTEST {
-                put(Kind::Span, self.name, (began, now), 0, 0, 0);
+                put(Kind::Span, self.name, (began, now), a, b, 0);
             }
         }
     }
@@ -209,7 +215,7 @@ impl Drop for Span {
     #[inline(always)]
     fn drop(&mut self) {
         if self.began != 0 {
-            self.close();
+            self.close(0, 0);
         }
     }
 }
