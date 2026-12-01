@@ -3050,7 +3050,21 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{ahead_of_present, flagged_pieces, landable};
+
+    /// What is told ahead stops at the first present the card has not run.
+    #[test]
+    fn telling_ahead_stops_at_a_present_not_run() {
+        let (thing, flight) = (None, Some(None));
+        // A flight, its write, the present (fence 7), a signal, a flight.
+        let line = [flight, thing, Some(Some(7)), thing, flight, thing];
+        assert_eq!(ahead_of_present(&line, 6), 4);
+        // The next frame's present is not sent: nothing of it is told.
+        assert_eq!(ahead_of_present(&line, 7), 0);
+        assert_eq!(ahead_of_present(&[thing, Some(Some(7)), thing, Some(Some(9)), thing], 7), 5);
+        assert_eq!(ahead_of_present(&[thing, thing], 0), 0);
+        assert_eq!(ahead_of_present(&[], 0), 0);
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -3335,7 +3349,93 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    /// A present's copy to the back buffer ([`Host::execute_own`]).
+    present: bool,
 }
+
+/// Whether the title is told a frame ahead (`VICTORY_TELL_AHEAD=1`; off by
+/// default: an experiment).
+///
+/// The title sends a frame, presents, and then spins on a fence's value
+/// until the card has run nearly all of it; only then does it build the next
+/// frame, with the card standing. The frame is the sum of the two.
+///
+/// With the switch the values that say "the card is here" (bottom-of-pipe
+/// writes of a value, fence signals) are told once their own frame's
+/// present is sent and the card has run the present before it, whatever of
+/// their frame is still in the air: the title builds frame N+1 while the
+/// card runs frame N, and is never more than that one frame ahead. A wait
+/// in the middle of a frame (no present sent behind it yet) is answered
+/// when the card is there, as before: the title reads what the card wrote. What flights' shaders write still reaches
+/// title memory when the card has run them, so the title may read it a frame
+/// old; timestamps are told when they are true.
+pub(crate) fn tell_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TELL_AHEAD").is_some_and(|v| v == "1") && relay())
+}
+
+/// How many of `line`'s things belong to the frame of its first present
+/// the card has not run ([`tell_ahead`]): what is ahead of that present,
+/// the present, and what follows it up to the next flight (the title
+/// signals its frame's fence behind the present). `runs` holds, for each
+/// thing, `None` (not a flight), `Some(None)` (a flight) or the present's
+/// value on the host's fence. None with no such present: the frame they
+/// belong to is not all sent.
+fn ahead_of_present(runs: &[Option<Option<u64>>], completed: u64) -> usize {
+    let Some(present) = runs.iter().position(|p| matches!(p, Some(Some(p)) if *p > completed)) else {
+        return 0;
+    };
+    let behind = runs[present + 1..].iter().position(|r| r.is_some()).unwrap_or(runs.len() - present - 1);
+    present + 1 + behind
+}
+
+/// [`tell_ahead`]: tells, in the line's order, the values and signals ahead
+/// of the first present the card has not run, and takes them out of the
+/// line. Not while a landing has things in hand: those are told first.
+fn tell_ahead_now(line: &mut Line, completed: u64) {
+    if line.settling || !line.in_hand.is_empty() {
+        return;
+    }
+    let presents: Vec<Option<Option<u64>>> = line
+        .line
+        .iter()
+        .map(|l| match l {
+            Late::Run(f) => Some(f.present.then_some(f.fence)),
+            _ => None,
+        })
+        .collect();
+    let n = ahead_of_present(&presents, completed);
+    let mut at = 0;
+    let mut told = 0u64;
+    line.line.retain(|item| {
+        at += 1;
+        if at > n {
+            return true;
+        }
+        match item {
+            Late::Write(to, what @ crate::queue::Written::Value(_), bytes) => {
+                what.write(*to as *mut u8, *bytes);
+                told += 1;
+                false
+            }
+            Late::Signal(fence, value) => {
+                crate::fence::set(*fence as crate::object::This, *value);
+                told += 1;
+                false
+            }
+            _ => true,
+        }
+    });
+    if told > 0 {
+        let all = TOLD_AHEAD.fetch_add(told, Ordering::Relaxed) + told;
+        if all / 4096 != (all - told) / 4096 {
+            tracing::info!(all, "values and signals told a frame ahead (VICTORY_TELL_AHEAD=1)");
+        }
+    }
+}
+
+/// Values and signals told by [`tell_ahead_now`].
+static TOLD_AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One thing in the line of what waits for the card, in order.
 enum Late {
@@ -3864,6 +3964,13 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     }
     line.line.push(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
+    if tell_ahead()
+        && let Some(host) = host()
+    {
+        // SAFETY: a plain query.
+        let completed = unsafe { host.fence.GetCompletedValue() };
+        tell_ahead_now(&mut line, completed);
+    }
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
     // the helper thread for it.
@@ -4255,6 +4362,14 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                if tell_ahead() {
+                    let before = line.line.len();
+                    tell_ahead_now(&mut line, completed);
+                    if line.line.len() != before {
+                        // Counted again: the line is shorter.
+                        continue;
+                    }
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -5960,6 +6075,11 @@ impl Host {
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
             *poke = true;
+            if tell_ahead() {
+                // SAFETY: a plain query.
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                tell_ahead_now(&mut line, completed);
+            }
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
@@ -6188,9 +6308,16 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                present: false,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            let most = *flying >= late_most();
+            if tell_ahead() {
+                // SAFETY: a plain query.
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                tell_ahead_now(&mut line, completed);
+            }
+            most
         };
         // Published: in the air from here on; the sender sends it.
         if let Some(handoff) = sent.handoff {
@@ -6252,8 +6379,14 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                present: true,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
+            if tell_ahead() {
+                // SAFETY: a plain query.
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                tell_ahead_now(&mut line, completed);
+            }
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
