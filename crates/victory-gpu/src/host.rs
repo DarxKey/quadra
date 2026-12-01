@@ -5092,12 +5092,15 @@ impl Host {
                     // in place into the CPU's sides first, then from there
                     // to the card sides; those ranges are not in `dirty`'s
                     // (`crate::shadow::card_dirty`).
-                    let pulls: Vec<(usize, Vec<crate::shadow::Pull>)> = dirty
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (shadow, _))| (i, shadow.card_take_pulled()))
-                        .filter(|(_, p)| !p.is_empty())
-                        .collect();
+                    let pulls: Vec<(usize, Vec<crate::shadow::Pull>)> = if crate::shadow::card_pull() {
+                        dirty.iter()
+                            .enumerate()
+                            .map(|(i, (shadow, _))| (i, shadow.card_take_pulled()))
+                            .filter(|(_, p)| !p.is_empty())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     if !pulls.is_empty() {
                         let mut staged = Vec::new();
                         for (i, pulled) in &pulls {
@@ -5185,11 +5188,15 @@ impl Host {
                             // (What the card copied from title memory in
                             // place is hashed again too, in order with the
                             // rest.)
-                            let mut hashed: Vec<(usize, usize)> = ranges.to_vec();
-                            if let Some(pulled) = pulled_of(shadow) {
-                                hashed.extend(pulled.iter().map(|p| (p.from, p.to)));
-                                hashed.sort_unstable();
-                            }
+                            let mut with_pulls;
+                            let hashed = if let Some(pulled) = pulled_of(shadow) {
+                                with_pulls = ranges.to_vec();
+                                with_pulls.extend(pulled.iter().map(|p| (p.from, p.to)));
+                                with_pulls.sort_unstable();
+                                with_pulls.as_slice()
+                            } else {
+                                ranges.as_slice()
+                            };
                             for run in hashed.iter().map(|&(a, b)| shadow.card_run(a, b)) {
                                 match runs.last_mut() {
                                     Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),

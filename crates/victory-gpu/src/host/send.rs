@@ -222,8 +222,15 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        if copy.pairs.1 == 0 {
+            continue;
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
+        if ranges.len() <= RUNS_AT_A_TIME {
+            work.push((from, ranges.as_slice(), to));
+            continue;
+        }
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {

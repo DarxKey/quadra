@@ -841,6 +841,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Arc<Vec<(usize, usiz
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    let pulls_enabled = card_pull();
     for weak in touched {
         let Some(shadow) = weak.upgrade() else {
             continue;
@@ -854,7 +855,11 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Arc<Vec<(usize, usiz
                 let all = joined(std::mem::take(&mut *dirty));
                 // Ranges the card copies from title memory in place go up
                 // from there, not as the CPU's side has them now.
-                let pull = std::mem::take(&mut *c.pull.lock().unwrap_or_else(|e| e.into_inner()));
+                let pull = if pulls_enabled {
+                    std::mem::take(&mut *c.pull.lock().unwrap_or_else(|e| e.into_inner()))
+                } else {
+                    Vec::new()
+                };
                 let (ranges, all) = if pull.is_empty() {
                     let all = Arc::new(all);
                     (Arc::clone(&all), all)
@@ -873,7 +878,8 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Arc<Vec<(usize, usiz
                 }
                 ranges
             });
-        let pulled = || shadow.card.as_ref().is_some_and(|c| !c.pulled.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        let pulled =
+            || pulls_enabled && shadow.card.as_ref().is_some_and(|c| !c.pulled.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         if let Some(ranges) = ranges
             && (!ranges.is_empty() || pulled())
         {
