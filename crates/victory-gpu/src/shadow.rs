@@ -2144,6 +2144,125 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// Shares `workers.queue` directly (1 lock on entry, 0 locks on exit for
 /// non-last helpers, 0 heap allocations). Falls back inline if nested.
 pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    wide_each_scoped_with(len, grain, false, f)
+}
+
+/// `VICTORY_NESTED_WIDE=1` (off by default): the long pieces of work spread
+/// from inside work already spread ([`wide_each_scoped_long`]: the parts of
+/// a refresh that copies megabytes) go to the helpers that are free, as
+/// jobs, instead of all being done by the thread that has them.
+///
+/// Why: at the bar (traces BW01) 86 % of the submitting thread's wait under
+/// the last helper's refreshes lay over refreshes that copy more than 1 MiB
+/// (4 to 13 MiB each), cut into 256 KiB parts that one helper then did one
+/// after another while the others had ended their share.
+pub(crate) fn nested_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NESTED_WIDE").is_some_and(|v| v == "1"))
+}
+
+/// [`wide_each_scoped`] for chunks that are each long (tens of microseconds
+/// and more): called while other work is spread, the chunks are offered to
+/// the free helpers ([`nested_wide`]).
+pub(crate) fn wide_each_scoped_long(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    wide_each_scoped_with(len, grain, nested_wide(), f)
+}
+
+/// The chunks of `0..len` to this thread and, as jobs in the helpers' queue,
+/// to whichever helpers are free: for work spread from inside spread work,
+/// whose one scoped place is taken.
+fn each_as_jobs(workers: &Workers, len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    struct Shared {
+        work: ScopedWork,
+        /// The next chunk to take.
+        next: AtomicUsize,
+        /// Jobs that may be in `work`.
+        running: AtomicUsize,
+        panicked: std::sync::atomic::AtomicBool,
+    }
+    // SAFETY: `work` is called from several threads at once, which the
+    // closure behind it allows (`Sync`); the rest is atomics.
+    unsafe impl Sync for Shared {}
+    struct Leave<'a>(&'a Shared);
+    impl Drop for Leave<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.panicked.store(true, Ordering::SeqCst);
+            }
+            self.0.running.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let chunks = len.div_ceil(grain);
+    // SAFETY: the erased lifetime: a job calls `work` only for a chunk it
+    // took, having counted itself in `running` before; and this function
+    // returns only once every chunk is taken and `running` is 0. A job that
+    // starts later finds no chunk and never touches `work`.
+    let work = ScopedWork(unsafe {
+        std::mem::transmute::<*const (dyn Fn(usize, usize) + Sync + '_), *const (dyn Fn(usize, usize) + Sync + 'static)>(f)
+    });
+    let shared = Arc::new(Shared {
+        work,
+        next: AtomicUsize::new(0),
+        running: AtomicUsize::new(0),
+        panicked: std::sync::atomic::AtomicBool::new(false),
+    });
+    let helpers = (chunks - 1).min(wide_threads());
+    {
+        let mut q = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..helpers {
+            let shared = shared.clone();
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            q.jobs.push_back(Box::new(move || {
+                shared.running.fetch_add(1, Ordering::SeqCst);
+                let _leave = Leave(&shared);
+                loop {
+                    let i = shared.next.fetch_add(1, Ordering::SeqCst);
+                    if i >= chunks {
+                        break;
+                    }
+                    let lo = i * grain;
+                    // SAFETY: as above.
+                    unsafe { (*shared.work.0)(lo, (lo + grain).min(len)) };
+                }
+            }));
+        }
+    }
+    if helpers >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (0..helpers).for_each(|_| workers.more.notify_one());
+    }
+    // (Counted like a job, so that a panic here still waits for the others.)
+    shared.running.fetch_add(1, Ordering::SeqCst);
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        loop {
+            let i = shared.next.fetch_add(1, Ordering::SeqCst);
+            if i >= chunks {
+                break;
+            }
+            let lo = i * grain;
+            f(lo, (lo + grain).min(len));
+        }
+    }));
+    // No chunk is left to take, whatever happened above.
+    shared.next.fetch_add(chunks, Ordering::SeqCst);
+    shared.running.fetch_sub(1, Ordering::SeqCst);
+    // The others' chunks are short: awake until they end.
+    let mut turns = 0u32;
+    while shared.running.load(Ordering::SeqCst) > 0 {
+        std::hint::spin_loop();
+        turns = turns.wrapping_add(1);
+        if turns.is_multiple_of(256) {
+            std::thread::yield_now();
+        }
+    }
+    if let Err(panic) = ran {
+        std::panic::resume_unwind(panic);
+    }
+    assert!(!shared.panicked.load(Ordering::SeqCst), "a nested wide job panicked");
+}
+
+fn wide_each_scoped_with(len: usize, grain: usize, long: bool, f: &(dyn Fn(usize, usize) + Sync)) {
     let grain = grain.max(1);
     if len == 0 {
         return;
@@ -2178,6 +2297,10 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
         }
     };
     if !claimed {
+        if long {
+            each_as_jobs(workers, len, grain, f);
+            return;
+        }
         let mut lo = 0;
         while lo < len {
             let hi = (lo + grain).min(len);
@@ -2566,6 +2689,34 @@ mod wide_tests {
             });
         });
         assert_eq!(total.load(Ordering::Relaxed), 32);
+    }
+
+    #[test]
+    fn long_chunks_nested_in_spread_work_go_out_as_jobs_and_are_each_done_once() {
+        let workers = super::workers();
+        for &(len, grain) in &[(2, 1), (9, 1), (64, 3), (257, 8)] {
+            let hits: Vec<AtomicUsize> = (0..len).map(|_| AtomicUsize::new(0)).collect();
+            super::each_as_jobs(workers, len, grain, &|lo, hi| {
+                busy(200);
+                for slot in &hits[lo..hi] {
+                    slot.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            for (i, slot) in hits.iter().enumerate() {
+                assert_eq!(slot.load(Ordering::Relaxed), 1, "len={len} grain={grain} index={i}");
+            }
+        }
+        // Inside spread work: every chunk of every nested spread once.
+        let total = AtomicUsize::new(0);
+        super::wide_each_scoped(16, 1, &|lo, hi| {
+            for _ in lo..hi {
+                super::wide_each_scoped_with(40, 1, true, &|a, b| {
+                    busy(50);
+                    total.fetch_add(b - a, Ordering::Relaxed);
+                });
+            }
+        });
+        assert_eq!(total.load(Ordering::Relaxed), 16 * 40);
     }
 
     /// What a pass costs beyond its work (`VICTORY_PASSES_HOT`): passes of
@@ -5458,7 +5609,7 @@ impl Shadow {
                 at = next;
             }
         }
-        wide_each_scoped(parts.len(), 1, &|lo, hi| {
+        wide_each_scoped_long(parts.len(), 1, &|lo, hi| {
             for &(from, to, known) in &parts[lo..hi] {
                 self.take(from, to, known);
             }
