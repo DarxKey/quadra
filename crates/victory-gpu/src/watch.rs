@@ -1152,8 +1152,31 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
                 crate::cores::keep_on_fast_cores("victory-ask");
                 // (The submitting thread waits for it.)
                 let mut priority = crate::cores::Priority::new();
+                // `VICTORY_ASK_PRIORITY=<n>` (-2 to 2; 2, the highest, unless
+                // given; `keep`: as the other helpers, as before). The
+                // submitting thread waits for each asking, and this thread
+                // was woken late among the helpers and the title's threads
+                // (foxhound PR #93: 5.9 -> 3.1 ms a frame of that wait on a
+                // Ryzen 5 5600X).
+                let highest = match std::env::var("VICTORY_ASK_PRIORITY").ok().as_deref().map(str::trim) {
+                    Some("keep") => None,
+                    Some(v) => Some(v.parse::<i32>().map_or(2, |p| p.clamp(-2, 2))),
+                    None => Some(2),
+                };
                 jobs.into_iter().for_each(|job| {
-                    priority.keep();
+                    match highest {
+                        Some(p) => {
+                            thread_local! {
+                                static SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+                            }
+                            if !SET.replace(true) {
+                                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                                // SAFETY: this thread's own priority.
+                                unsafe { SetThreadPriority(GetCurrentThread(), p) };
+                            }
+                        }
+                        None => priority.keep(),
+                    }
                     job()
                 })
             })
