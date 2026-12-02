@@ -6863,7 +6863,13 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
+            // (Gathered already for the asking begun first, unless the list
+            // of steps done on the card joined the submission since: the
+            // walk over every step was made twice, 2.7 % of this thread at
+            // the bar with the two, profile DK01.)
+            if asked_first.is_none() || own.is_some() {
+                batch.copy_spans(runs);
+            }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
