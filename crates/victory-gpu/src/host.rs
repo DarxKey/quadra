@@ -9920,10 +9920,12 @@ impl Batch {
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
-        const FEW: usize = 256;
+        // (`VICTORY_REFRESH_FEW`: another number, for measuring.)
+        static FEW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let few = *FEW.get_or_init(|| std::env::var("VICTORY_REFRESH_FEW").ok().and_then(|v| v.parse().ok()).unwrap_or(256));
         const MANY_CHUNK: usize = 8;
         let mut spans = spans;
-        let many = spans.len() > FEW;
+        let many = spans.len() > few;
         let kept = crate::watch::is_kept();
         // Where a flush's time goes, said every 4096 flushes: telling those
         // that copy nothing, asking ahead, the notes taken again, the copies
