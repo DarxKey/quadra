@@ -4953,7 +4953,10 @@ fn late_look(at: usize) -> bool {
     let began = std::time::Instant::now();
     let mut tries = 0u32;
     let mut how = "not at all";
-    while began.elapsed().as_millis() < 10 {
+    // (A mapping being changed takes the notes of its blocks before their
+    // protection goes with the view: longer for that, run DA08.)
+    let changes_before = changes();
+    while began.elapsed().as_millis() < if changes() % 2 == 1 || changes() != changes_before { 50 } else { 10 } {
         tries += 1;
         let mut g = guards();
         if open(&mut g, at, at + 1) != 0 {
@@ -4983,6 +4986,7 @@ fn late_look(at: usize) -> bool {
         tracing::warn!(
             seen, at = format_args!("{at:#x}"), protected = was.0, opening = was.1, open_done = was.2, busy = was.3, aliased = was.4, noted = was.5,
             kind = format_args!("{:#x}", info.Type), allocated = format_args!("{:#x}", info.AllocationProtect), tries, how,
+            changes_before, changes_after = changes(), microseconds = began.elapsed().as_micros() as u64,
             "a write fault at a read-only block that was not taken for a guarded one: looked at again"
         );
     }
