@@ -228,6 +228,36 @@ fn recheck_soon() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SOON").is_none_or(|v| v != "0"))
 }
 
+/// A texture found changed with nothing to tell of it is one the title
+/// paints itself (the planes of its movies, written by its own decoder
+/// through another view of their pages): from then on it is looked at every
+/// [`PAINTED_EVERY`] frames, until [`PAINTED_LOOKS`] looks in a row found it
+/// as it was. With the looks of [`RECHECK_FRAMES`] alone the bar's screens
+/// were found changed 120 and 400 frames after their upload, 44 to 123
+/// times a run. `VICTORY_RECHECK_PAINTED=0`: those looks alone, as before.
+fn recheck_painted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_PAINTED").is_none_or(|v| v != "0"))
+}
+
+/// The mark, in the count of looks, of a texture the title paints itself
+/// ([`recheck_painted`]); the bits beneath count its looks since a change.
+const PAINTED: u8 = 0x80;
+/// Frames between two looks at such a texture.
+const PAINTED_EVERY: u64 = 2;
+/// Looks that find such a texture as it was before it is left alone (ten
+/// seconds at thirty frames a second).
+const PAINTED_LOOKS: u8 = 127;
+
+/// When a texture a look found as it was is looked at next: the frames to
+/// wait and the count of looks then, or `None` if it is left alone.
+fn look_again(looks: u8) -> Option<(u64, u8)> {
+    if looks & PAINTED != 0 {
+        return (looks & !PAINTED < PAINTED_LOOKS - 1).then_some((PAINTED_EVERY, looks + 1));
+    }
+    RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
+}
+
 /// Frames ahead the pass before a bake takes slots from that are due only
 /// then ([`bake_exact`]): those of notices (1 and 2), and the first looks
 /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
@@ -870,7 +900,22 @@ impl<T> HeapRanges<T> {
 
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::{HEAP_ROUND, HeapRanges, PAINTED, PAINTED_EVERY, PAINTED_LOOKS, look_again};
+
+    #[test]
+    fn a_painted_texture_is_looked_at_often_and_then_left() {
+        assert_eq!(look_again(0), Some((12, 1)));
+        assert_eq!(look_again(4), None);
+        assert_eq!(look_again(PAINTED), Some((PAINTED_EVERY, PAINTED + 1)));
+        let mut looks = PAINTED;
+        let mut n = 0;
+        while let Some((_, next)) = look_again(looks) {
+            assert!(next & PAINTED != 0);
+            looks = next;
+            n += 1;
+        }
+        assert_eq!(n, u32::from(PAINTED_LOOKS) - 1);
+    }
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
@@ -3470,6 +3515,8 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
+            // The count of looks its next upload starts from.
+            let mut looks_from = 0;
             // What the queue knew of it when the slots due were taken, while
             // its marks say it holds the write handed out still; else (or with
             // `VICTORY_QUEUE_BATCH=0`) asked now.
@@ -3482,8 +3529,8 @@ impl State {
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
-                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                    tells.tell(index, write, match look_again(looks) {
+                        Some((wait, looks)) => Told::Recheck(frame + wait, (at, len), print, looks, uploaded),
                         None => Told::Done(None),
                     });
                     continue;
@@ -3491,8 +3538,12 @@ impl State {
                 if recheck_soon() {
                     again_in = 1;
                 }
+                if recheck_painted() {
+                    looks_from = PAINTED;
+                }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                // (One known to be painted is not told of each time: counted alone.)
+                if looks & PAINTED == 0 && (n < 200 || n.is_multiple_of(1000)) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -3507,7 +3558,8 @@ impl State {
                         address = format_args!("{at:#x}"),
                         bytes = len,
                         frames_after_upload = frame.saturating_sub(uploaded),
-                        looks,
+                        looks = looks & !PAINTED,
+                        painted = looks & PAINTED != 0,
                         changed = n + 1,
                         "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
                     );
@@ -3718,7 +3770,7 @@ impl State {
                     memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
                 });
                 tells.tell(index, write, match memory {
-                    Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+                    Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, looks_from, frame),
                     None => Told::Done(again),
                 });
                 continue;
@@ -3853,7 +3905,7 @@ impl State {
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             tells.tell(index, write, match memory {
                 // Whole and uploaded: looked at again (see above).
-                Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+                Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, looks_from, frame),
                 None => Told::Done(again),
             });
         }
