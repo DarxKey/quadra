@@ -2022,7 +2022,15 @@ pub(crate) extern "system" fn create_heap(
         pending: Default::default(),
         #[cfg(windows)]
         written: (placed && visible)
-            .then(|| crate::watch::track(start as usize, size as usize, true))
+            .then(|| {
+                // Its part in the graphics heap's twin (`crate::heap_twin`),
+                // the pool rewritten every frame, is brought up to date by
+                // the twin: the heap's records are of the part before it
+                // (all of it without the twin).
+                let end = start + size;
+                let lo = crate::heap_twin::start_of(end - 1).map_or(end, |twin| twin.max(start));
+                crate::watch::track(start as usize, (lo - start) as usize, true)
+            })
             .flatten(),
     });
     #[cfg(windows)]

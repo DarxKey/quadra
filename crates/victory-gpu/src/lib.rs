@@ -56,6 +56,33 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+mod heap_twin;
+
+/// The graphics heap of the build that runs (`victory-game`'s
+/// `GraphicsHeap`), given before the title runs: with `VICTORY_HEAP_TWIN=1`
+/// the heap the title asks for with allocation type `kind` and `total` bytes
+/// becomes private memory, and its bytes after `prefix` get a twin in the
+/// card's memory (`heap_twin`). Without this, the switch does nothing.
+#[cfg(windows)]
+pub fn heap_twin_layout(total: usize, prefix: usize, kind: u32) {
+    heap_twin::set_layout(heap_twin::Layout { total, prefix, kind });
+}
+
+/// With `VICTORY_HEAP_TWIN=1` and the build's heap known: the allocation type
+/// and size of the reservation `xmem` makes private memory (`None`: the
+/// heap is reserved as always).
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted().map(|l| (l.kind, l.total))
+}
+
+/// The title's graphics heap is private memory the kernel watches at
+/// `[at, at + len)` (`xmem`, [`heap_twin_wanted`]): its twin is made.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
+#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;

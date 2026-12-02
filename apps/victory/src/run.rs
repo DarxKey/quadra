@@ -153,6 +153,16 @@ pub fn run(
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
+    // The known build's graphics heap, for `VICTORY_HEAP_TWIN=1` (experimental,
+    // off by default; from Darner): 185 MB in five parts; the first two (10 MB
+    // and 1 MB) keep their treatment, the last three are the transient pool,
+    // the per-frame arenas and the constant heaps the card reads. With the
+    // switch off, or for another build, nothing changes (`victory-gpu`'s
+    // `heap_twin`).
+    #[cfg(windows)]
+    if execute && hash.as_str() == "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93" {
+        victory_hle::heap_twin_layout(0xb90_0000, 0xb0_0000, 0x4_2000);
+    }
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one.

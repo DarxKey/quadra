@@ -1366,6 +1366,9 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// When the title last submitted the list, as `crate::heap_twin` counts
+    /// (0 without the twin).
+    pub(crate) twin_seq: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
@@ -3244,6 +3247,9 @@ struct Handoff {
     take: Option<CardTake>,
     flown: bool,
     heaps: crate::descriptor::SyncedHeaps,
+    /// The title's submission count its lists need in the graphics heap's
+    /// twin (`crate::heap_twin::needed`; 0 without the twin).
+    twin_needed: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -5121,6 +5127,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                twin_seq: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
@@ -6449,6 +6456,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // What the CPU wrote in the twinned graphics heap, up before the
+        // lists run (`crate::heap_twin`, `VICTORY_HEAP_TWIN`; nothing without).
+        crate::heap_twin::sync(h.twin_needed);
         place_preludes(&mut h.lists, std::mem::take(&mut h.preludes));
         split.part(15);
         stage.next("sending: the lists");
@@ -7033,6 +7043,7 @@ impl Host {
                 take,
                 flown,
                 heaps: heaps_synced,
+                twin_needed: crate::heap_twin::needed(runs),
             };
             let sent = Sent {
                 number: this_submission,
@@ -7056,6 +7067,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // What the CPU wrote in the twinned graphics heap, up before the
+        // lists run (`crate::heap_twin`, `VICTORY_HEAP_TWIN`; nothing without).
+        crate::heap_twin::sync(crate::heap_twin::needed(runs));
         place_preludes(&mut lists, preludes);
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -9055,6 +9069,10 @@ impl HostList {
                     }
                     crate::port::copied(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    // Into the graphics heap's twin too, if it holds the bytes.
+                    if crate::heap_twin::contains(dst as u64, len as u64) {
+                        crate::heap_twin::wrote_through(dst, len);
+                    }
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -9117,9 +9135,11 @@ impl HostList {
                     let _step = crate::timeline::span("a step of ours");
                     work();
                     // It wrote title memory, where is not known here: the
-                    // submission's one asking ends, later refreshes ask anew.
+                    // submission's one asking ends, later refreshes ask anew,
+                    // and the next sync of the heap's twin is not left out.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        crate::heap_twin::ours(0, usize::MAX);
                     }
                     #[cfg(feature = "diagnostics")]
                     {
