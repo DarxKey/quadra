@@ -1430,12 +1430,39 @@ pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) 
     })
 }
 
+/// How [`writes_with`] came by its answers, and the nanoseconds of each way:
+/// asked ahead, read-only since an asking noted it, asked ahead by another
+/// while the range was waited for, the kernel asked, the guards asked, not
+/// watched; said every 65536 askings.
+static WAYS: [[std::sync::atomic::AtomicU64; 2]; 6] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 6];
+
+fn way(which: usize, began: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    WAYS[which][0].fetch_add(1, Relaxed);
+    WAYS[which][1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    static ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if ALL.fetch_add(1, Relaxed) % 65536 == 65535 {
+        let w: Vec<String> = WAYS
+            .iter()
+            .map(|w| {
+                let (n, ns) = (w[0].swap(0, Relaxed), w[1].swap(0, Relaxed));
+                format!("{n} ({:.1} us each)", ns as f64 / 1e3 / n.max(1) as f64)
+            })
+            .collect();
+        tracing::info!(
+            "the last 65536 askings about writes of copies: {} asked ahead, {} read-only since noted, {} asked by another meanwhile, {} by the kernel, {} by the guards, {} not watched",
+            w[0], w[1], w[2], w[3], w[4], w[5]
+        );
+    }
+}
+
 fn writes_with<T>(
     start: usize,
     end: usize,
     guarded: bool,
     project: impl Fn(&Journal, usize, usize) -> T,
 ) -> Option<(u64, T)> {
+    let began = std::time::Instant::now();
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -1447,6 +1474,7 @@ fn writes_with<T>(
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| ahead_holds(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
+        way(0, began);
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
@@ -1457,12 +1485,16 @@ fn writes_with<T>(
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        let known = Some((next_asking(), of(&j)));
+        drop(j);
+        way(1, began);
+        return known;
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
     if let Some(known) = ahead(&journal()) {
+        way(2, began);
         return Some(known);
     }
     let mut guards_asked = false;
@@ -1473,6 +1505,7 @@ fn writes_with<T>(
         None => {
             guards_asked = true;
             if !guarded {
+                way(5, began);
                 return None;
             }
             #[cfg(feature = "diagnostics")]
@@ -1495,7 +1528,10 @@ fn writes_with<T>(
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        let known = Some((next_asking(), of(&j)));
+        drop(j);
+        way(3 + usize::from(guards_asked), began);
+        return known;
     }
     let answer = {
         let mut j = journal_mut();
@@ -1511,6 +1547,7 @@ fn writes_with<T>(
     if guards_asked && light() {
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
+    way(3 + usize::from(guards_asked), began);
     Some(answer)
 }
 
