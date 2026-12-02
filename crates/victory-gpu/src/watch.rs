@@ -4884,7 +4884,7 @@ pub(crate) fn install() {
         }
         match ours {
             Some(exit) => fail(exit),
-            None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
+            None if came_back(at, true) || late_look(at) => EXCEPTION_CONTINUE_EXECUTION,
             None => EXCEPTION_CONTINUE_SEARCH,
         }
     }
@@ -4893,6 +4893,63 @@ pub(crate) fn install() {
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
     });
+}
+
+/// A write fault at a read-only page that nothing above took for ours (run
+/// CP03: a title's copy of descriptors, twice in one block, and the title
+/// went down): the notes as they are said, and the block looked at again for
+/// 10 ms, a change of protection on another thread being the one thing that
+/// may yet make it ours or writable. Whether the write can be made again.
+fn late_look(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State != MEM_COMMIT || info.Protect != PAGE_READONLY {
+        return false;
+    }
+    let block = at / BLOCK;
+    let bits = |b: &Bits| b.any(block, block + 1);
+    let noted = guards().protected.contains(block);
+    let was = (bits(&PROTECTED), bits(&OPENING), bits(&OPEN_DONE), bits(&BUSY), bits(&ALIASED), noted);
+    let began = std::time::Instant::now();
+    let mut tries = 0u32;
+    let mut how = "not at all";
+    while began.elapsed().as_millis() < 10 {
+        tries += 1;
+        let mut g = guards();
+        if open(&mut g, at, at + 1) != 0 {
+            g.opened(block);
+            how = "opened";
+            break;
+        }
+        drop(g);
+        if writable(at) {
+            how = "writable";
+            break;
+        }
+        std::thread::yield_now();
+    }
+    // Whose it is not: a guard's leftover on a block of title view memory is
+    // read-only with nothing noted, and nothing would open it again.
+    if how == "not at all" && !bits(&PROTECTED) && !bits(&BUSY) && !bits(&OPENING) && info.AllocationProtect == windows_sys::Win32::System::Memory::PAGE_READWRITE {
+        let mut old = 0;
+        // SAFETY: memory allocated read-write, read-only now, that none of our notes hold.
+        if unsafe { windows_sys::Win32::System::Memory::VirtualProtect((block * BLOCK) as *const _, BLOCK, windows_sys::Win32::System::Memory::PAGE_READWRITE, &mut old) } != 0 {
+            how = "made writable, a leftover";
+        }
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen.is_power_of_two() {
+        tracing::warn!(
+            seen, at = format_args!("{at:#x}"), protected = was.0, opening = was.1, open_done = was.2, busy = was.3, aliased = was.4, noted = was.5,
+            kind = format_args!("{:#x}", info.Type), allocated = format_args!("{:#x}", info.AllocationProtect), tries, how,
+            "a write fault at a read-only block that was not taken for a guarded one: looked at again"
+        );
+    }
+    how != "not at all"
 }
 
 /// Whether `at` is committed read-write memory now.
