@@ -647,6 +647,9 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
+        if matches!(self, Job::Present(..)) {
+            spin(1);
+        }
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -723,6 +726,22 @@ impl Work for Job {
 }
 
 static LANE: Lane<Job> = Lane::new();
+
+/// A measuring aid: at every present, `VICTORY_SPIN_TITLE_US` microseconds
+/// of nothing on the title's thread (0) and `VICTORY_SPIN_SUBMIT_US` on ours
+/// (1). What the frame grows by says which of the two it waits for.
+fn spin(who: usize) {
+    static US: OnceLock<[u64; 2]> = OnceLock::new();
+    let us = US.get_or_init(|| {
+        ["VICTORY_SPIN_TITLE_US", "VICTORY_SPIN_SUBMIT_US"].map(|name| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    })[who];
+    if us > 0 {
+        let until = Instant::now() + Duration::from_micros(us);
+        while Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
+}
 
 /// Submissions and presents in the line that have not been given to the host
 /// yet.
@@ -988,6 +1007,7 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    spin(0);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
