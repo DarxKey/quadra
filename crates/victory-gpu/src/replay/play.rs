@@ -3209,6 +3209,7 @@ impl Player {
             }
             submissions = vec![all];
         }
+        let sending = Instant::now();
         // SAFETY: closed lists whose last run has finished.
         unsafe {
             for all in &submissions {
@@ -3231,9 +3232,17 @@ impl Player {
                 .queue
                 .ExecuteCommandLists(&[cast(&s.resolve.1)?]);
         }
+        let sent = sending.elapsed();
         self.worker
             .idle()
             .context("the card was lost running the frame")?;
+        // How long the calls that send took on this thread, and until the
+        // card had finished: whether the card waits for the processor.
+        eprintln!(
+            "sending the frame: {:.2} ms in the calls, {:.2} ms until the card finished",
+            sent.as_secs_f64() * 1e3,
+            sending.elapsed().as_secs_f64() * 1e3
+        );
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
