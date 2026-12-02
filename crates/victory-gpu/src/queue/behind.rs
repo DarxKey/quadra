@@ -405,6 +405,7 @@ impl<W: Work> Lane<W> {
                 at.and_then(|at| Some((at, state.items.remove(at)?)))
             };
             let Some((at, next)) = next else {
+                why_not(0);
                 break;
             };
             // (Back where it was: parts of one submission share a number.)
@@ -584,6 +585,7 @@ impl Work for Job {
                 let met = wait.met();
                 let ahead = !met && crate::host::late_met_known(wait) == Some(true);
                 if !met && !ahead && !hosts().any(|list| crate::host::will_meet(list, wait)) {
+                    why_not(1);
                     return Err(next);
                 }
                 // Met by a flight in the air: on a queue of its own the
@@ -594,17 +596,30 @@ impl Work for Job {
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                    why_not(2);
                     return Err(next);
                 }
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                if count >= most || lists.1.len() + runs.len() > most_lists {
+                    why_not(3);
+                    return Err(next);
+                }
+                if let Some(why) = crate::host::not_joinable(hosts(), &runs) {
+                    why_not(4 + why);
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Present(..) => {
+                why_not(8);
+                return Err(next);
+            }
+            Job::Joined(..) | Job::Lists(..) => {
+                why_not(9);
+                return Err(next);
+            }
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -741,6 +756,26 @@ const JOINED: usize = 10;
 /// Microseconds of [`Lane::unfold`] (the lists detached, new host lists
 /// given to the title's lists), under the line's lock and not in [`BUSY`].
 const UNFOLDING: usize = 11;
+
+/// Why a part was not prepared with the one before it, counted: nothing
+/// behind it in the line, a memory value not met, a fence not reached, the
+/// most parts or lists, a title buffer copy in it, a step run on the CPU in
+/// it, a read of what the parts ahead write, (unused), a present, another
+/// kind of entry. Said every 8192 times.
+static WHY_NOT: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+fn why_not(why: usize) {
+    WHY_NOT[why].fetch_add(1, Relaxed);
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    if ALL.fetch_add(1, Relaxed) % 8192 == 8191 {
+        let n: Vec<u64> = WHY_NOT.iter().map(|w| w.load(Relaxed)).collect();
+        tracing::info!(
+            nothing_behind = n[0], value_not_met = n[1], fence_not_reached = n[2], most = n[3], buffer_copy = n[4], cpu_step = n[5],
+            reads_what_is_written = n[6], present = n[8], other = n[9], joined = STATS[JOINED].load(Relaxed),
+            "parts of submissions not joined to the one before, by reason, since the start"
+        );
+    }
+}
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).

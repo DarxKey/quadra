@@ -3905,8 +3905,17 @@ fn joins_asked() -> (usize, usize) {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
-        return false;
+    not_joinable(ahead, next).is_none()
+}
+
+/// [`joinable`], and why not: 0 a title buffer copy in `next`, 1 a step run
+/// on the CPU in it, 2 it reads what `ahead` writes.
+pub(crate) fn not_joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> Option<usize> {
+    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Run(_)))) {
+        return Some(1);
+    }
+    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..)))) {
+        return Some(0);
     }
     let ahead: Vec<&HostList> = ahead.collect();
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
@@ -3917,7 +3926,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    blocked_by(&joined, next, false).map(|_| 2)
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
