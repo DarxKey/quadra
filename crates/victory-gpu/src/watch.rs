@@ -2125,6 +2125,7 @@ fn settle(g: &mut Guards) {
             PUBLISHED.clear(other);
         }
         if g.protected.remove(block) {
+            trail(8, block, block + 1);
             g.clean.remove(block);
             PUBLISHED.clear(block);
             PROTECTED.clear(block);
@@ -2451,6 +2452,7 @@ fn apply_fixes(g: &mut Guards) {
         for fix in fixes {
             match fix {
                 Fix::Run { block, absent, held } => {
+                    trail(9, block, block + 1);
                     g.protected.remove(block);
                     g.clean.remove(block);
                     PUBLISHED.clear(block);
@@ -3789,6 +3791,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
+        trail(2, block, block + 1);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
         return true;
@@ -3806,6 +3809,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     let set = make_read_only;
     let note = |g: &mut Guards, from: usize, to: usize| {
+        trail(1, from, to);
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
     };
@@ -3926,6 +3930,7 @@ fn plan_run(g: &mut Guards, from: usize, to: usize, planned: &mut Planned) {
     // there, as in `protect_here`.
     let soft = soft_runs(from * BLOCK, (to - from) * BLOCK);
     let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
+    trail(7, from, to);
     let mut piece: Option<(usize, usize)> = None;
     for block in from..to {
         g.protected.insert(block);
@@ -4086,6 +4091,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     // All of them before the first can be written: a write through one is a
     // write of the others' bytes.
     for &block in blocks {
+        trail(3, block, block + 1);
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
@@ -4523,6 +4529,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    trail(5, at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
@@ -4543,6 +4550,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         }
     }
     let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    if !blocks.is_empty() {
+        trail(4, at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    }
     for block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
@@ -4587,6 +4597,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
+    trail(6, first, end);
     open(&mut g, at, end * BLOCK);
 }
 
@@ -4987,10 +4998,58 @@ fn late_look(at: usize) -> bool {
             seen, at = format_args!("{at:#x}"), protected = was.0, opening = was.1, open_done = was.2, busy = was.3, aliased = was.4, noted = was.5,
             kind = format_args!("{:#x}", info.Type), allocated = format_args!("{:#x}", info.AllocationProtect), tries, how,
             changes_before, changes_after = changes(), microseconds = began.elapsed().as_micros() as u64,
+            view = format_args!("{:#x}+{:#x}", info.AllocationBase as usize, info.RegionSize), trail = trail_of(block),
             "a write fault at a read-only block that was not taken for a guarded one: looked at again"
         );
     }
     how != "not at all"
+}
+
+/// The last things done to the guards of blocks, for [`late_look`]: what
+/// (see [`trail`]'s callers), the blocks `[from, to)`, the thread, and the
+/// microseconds since the first. A ring written without a lock: an entry
+/// read while it is written may be torn, which a reader of the log can bear.
+static TRAIL: [std::sync::atomic::AtomicU64; 3 * TRAIL_LEN] = [const { std::sync::atomic::AtomicU64::new(0) }; 3 * TRAIL_LEN];
+const TRAIL_LEN: usize = 4096;
+static TRAIL_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn trail_us() -> u64 {
+    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BEGAN.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// `what` was done to the guards of blocks `[from, to)`: 1 made read-only
+/// and noted, 2 another view made read-only, 3 opened, 4 forgotten for an
+/// unmapping, 5 a mapping told, 6 freed, 7 made read-only as planned, 8 the
+/// notes of a fault's opening settled, 9 a planned guard that failed.
+fn trail(what: u64, from: usize, to: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let i = 3 * (TRAIL_NEXT.fetch_add(1, Relaxed) % TRAIL_LEN);
+    // SAFETY: asks the system for this thread's number.
+    let thread = u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+    TRAIL[i].store(from as u64, Relaxed);
+    TRAIL[i + 1].store(to as u64, Relaxed);
+    TRAIL[i + 2].store(what << 60 | (thread & 0xf_ffff) << 40 | (trail_us() & 0xff_ffff_ffff), Relaxed);
+}
+
+/// What [`TRAIL`] holds of `block`, oldest first: "what:thread:microseconds
+/// ago", and with them the changes of mapping begun or ended since
+/// (`CHANGES` is not kept per entry).
+fn trail_of(block: usize) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = trail_us();
+    let next = TRAIL_NEXT.load(Relaxed);
+    let mut said = String::new();
+    for k in next.saturating_sub(TRAIL_LEN)..next {
+        let i = 3 * (k % TRAIL_LEN);
+        let (from, to, meta) = (TRAIL[i].load(Relaxed), TRAIL[i + 1].load(Relaxed), TRAIL[i + 2].load(Relaxed));
+        if (from..to).contains(&(block as u64)) {
+            use std::fmt::Write;
+            let ago = (now & 0xff_ffff_ffff).wrapping_sub(meta & 0xff_ffff_ffff) & 0xff_ffff_ffff;
+            let _ = write!(said, "{}:{}:{} ", meta >> 60, meta >> 40 & 0xf_ffff, ago);
+        }
+    }
+    said
 }
 
 /// Whether `at` is committed read-write memory now.

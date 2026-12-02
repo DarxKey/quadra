@@ -1940,7 +1940,9 @@ fn wide_threads() -> usize {
     asked.unwrap_or_else(|| *COUNTED.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8)))
 }
 
-/// `VICTORY_TAIL_HELP=1` (off by default): the thread that spread work over
+/// `VICTORY_TAIL_HELP` (on unless `0`, since series DH and DI: with
+/// [`nested_wide`] 31.5 to 31.7 fps at the bar where 30.6 to 31.0 were, the
+/// submitting thread deciding the frame): the thread that spread work over
 /// the helpers ([`wide_each_scoped`]) and is done with its own share takes
 /// the jobs waiting in the helpers' queue (the pieces a helper's long copy
 /// was cut into, [`wide_each`]) while helpers are still at work, instead of
@@ -1952,7 +1954,7 @@ fn wide_threads() -> usize {
 /// last helper, while the helpers, summed, were idle 85 % of theirs.
 pub(crate) fn tail_help() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TAIL_HELP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TAIL_HELP").is_none_or(|v| v != "0"))
 }
 
 fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {
@@ -2147,7 +2149,7 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
     wide_each_scoped_with(len, grain, false, f)
 }
 
-/// `VICTORY_NESTED_WIDE=1` (off by default): the long pieces of work spread
+/// `VICTORY_NESTED_WIDE` (on unless `0`, with [`tail_help`]): the long pieces of work spread
 /// from inside work already spread ([`wide_each_scoped_long`]: the parts of
 /// a refresh that copies megabytes) go to the helpers that are free, as
 /// jobs, instead of all being done by the thread that has them.
@@ -2158,7 +2160,7 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
 /// after another while the others had ended their share.
 pub(crate) fn nested_wide() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NESTED_WIDE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NESTED_WIDE").is_none_or(|v| v != "0"))
 }
 
 /// [`wide_each_scoped`] for chunks that are each long (tens of microseconds
