@@ -9925,6 +9925,16 @@ impl Batch {
         let mut spans = spans;
         let many = spans.len() > FEW;
         let kept = crate::watch::is_kept();
+        // Where a flush's time goes, said every 4096 flushes: telling those
+        // that copy nothing, asking ahead, the notes taken again, the copies
+        // on the threads.
+        static PARTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+        let mut mark = std::time::Instant::now();
+        let mut part = |i: usize| {
+            let now = std::time::Instant::now();
+            PARTS[i].fetch_add((now - mark).as_nanos() as u64, Ordering::Relaxed);
+            mark = now;
+        };
         if !many {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             let all = spans.len();
@@ -9932,14 +9942,17 @@ impl Batch {
             spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
+        part(0);
         let ahead = !kept && spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
+        part(1);
         if many || ahead {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         }
+        part(2);
         let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // When `!many`, no-ops were already filtered out so every remaining span
@@ -9973,6 +9986,20 @@ impl Batch {
                 FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
             }
         });
+        part(3);
+        PARTS[5].fetch_add((spans.len() + due.len()) as u64, Ordering::Relaxed);
+        PARTS[6].fetch_add(PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]), Ordering::Relaxed);
+        PARTS[7].fetch_add(u64::from(spans.len() + due.len() > 0), Ordering::Relaxed);
+        if PARTS[4].fetch_add(1, Ordering::Relaxed) % 4096 == 4095 {
+            let us = |i: usize| PARTS[i].swap(0, Ordering::Relaxed) as f64 / 4096e3;
+            let (a, b, c, d) = (us(0), us(1), us(2), us(3));
+            tracing::info!(
+                "a flush of refreshes, microseconds on average in the last 4096: {a:.0} telling those that copy nothing, {b:.0} asking the write watch ahead, {c:.0} taking the notes again, {d:.0} the copies on the threads; {:.1} copies a flush, their work summed over the threads {:.0} microseconds a flush; {} flushes had any",
+                PARTS[5].swap(0, Ordering::Relaxed) as f64 / 4096.0,
+                PARTS[6].swap(0, Ordering::Relaxed) as f64 / 4096.0,
+                PARTS[7].swap(0, Ordering::Relaxed)
+            );
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
