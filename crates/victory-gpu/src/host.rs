@@ -10751,6 +10751,10 @@ struct Meter {
     frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
+    /// When the frame before was counted; and, of the frames since the last
+    /// line: the longest (microseconds), those over 50 ms, those over 100 ms.
+    presented: Option<std::time::Instant>,
+    long: [u64; 3],
     drawn: u64,
     logged: std::time::Instant,
     /// The caption the window had, once read.
@@ -10765,6 +10769,8 @@ impl Meter {
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
+            presented: None,
+            long: [0; 3],
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
@@ -10787,6 +10793,15 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
+        // The line gives a mean over a second or more: one frame of 300 ms
+        // among thirty does not show in it, and is what a player feels.
+        let now = std::time::Instant::now();
+        if let Some(before) = self.presented.replace(now) {
+            let us = now.duration_since(before).as_micros() as u64;
+            self.long[0] = self.long[0].max(us);
+            self.long[1] += u64::from(us > 50_000);
+            self.long[2] += u64::from(us > 100_000);
+        }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -10796,6 +10811,16 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
+        let long = std::mem::take(&mut self.long);
+        if long[1] != 0 {
+            tracing::info!(
+                "long frames since the last line: the longest {:.0} ms, {} over 50 ms, {} of them over 100 ms (of {} frames)",
+                long[0] as f64 / 1e3,
+                long[1],
+                long[2],
+                self.frames
+            );
+        }
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
