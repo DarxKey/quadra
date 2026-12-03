@@ -22,7 +22,7 @@
 //! 18e57db8 found the same).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,10 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// The id of the worker thread making it now (0: none), and how many
+    /// draws wait for it this moment ([`boost`]).
+    maker: AtomicU64,
+    waiters: AtomicU32,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -170,6 +174,8 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            maker: AtomicU64::new(0),
+            waiters: AtomicU32::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -331,6 +337,69 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Workers raised to the title's priority for a waiting draw, since the start.
+static BOOSTED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the worker making a pipeline a draw waits for runs at normal
+/// priority while the draw waits (`VICTORY_PIPELINE_BOOST=1`; off by
+/// default). Workers run below the title's threads: in the world the title
+/// keeps the cores busy, and a frame waiting for a pipeline (up to
+/// `VICTORY_PIPELINE_WAIT_MS`, half a second) stood behind its worker for
+/// 360 to 460 ms at each pipeline first seen in play (the owner's session of
+/// 3 December: half of the frames over 100 ms came right after one). The
+/// waiting thread does nothing meanwhile, so the worker takes its share.
+/// After trustno1's Darner (`DARNER_PIPELINE_BOOST`).
+fn boosting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PIPELINE_BOOST"))
+}
+
+/// A worker's own priority between boosts.
+fn base_priority(screens_only: bool) -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST};
+    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+    if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL }
+}
+
+/// Sets the priority of the worker making `p`, if one is: normal (`up`) or
+/// the worker's base again.
+fn boost(p: &Pending, up: bool) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION,
+    };
+    if !boosting() {
+        return;
+    }
+    let maker = p.maker.load(Ordering::SeqCst);
+    if maker == 0 {
+        return;
+    }
+    let (id, screens_only) = (maker as u32, maker >> 32 != 0);
+    // SAFETY: a thread of this process by id; the handle is closed here. A
+    // worker that moved on meanwhile takes its base again at its next
+    // pipeline.
+    unsafe {
+        let thread = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, id);
+        if thread.is_null() {
+            return;
+        }
+        let priority = if up { THREAD_PRIORITY_NORMAL } else { base_priority(screens_only) };
+        if SetThreadPriority(thread, priority) != 0 && up {
+            told_boost();
+        }
+        CloseHandle(thread);
+    }
+}
+
+/// Counts a boost; a line at 1, 2, 4, 8... of them.
+fn told_boost() {
+    let n = BOOSTED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(boosted = n, "pipeline workers raised to normal priority for a waiting draw (VICTORY_PIPELINE_BOOST=1), since the start");
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
@@ -358,6 +427,10 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
+    // A draw waits: the worker making it runs at normal priority meanwhile.
+    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+        boost(p, true);
+    }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -368,6 +441,9 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
+    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+        boost(p, false);
+    }
     let waited = started.elapsed().min(left);
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
@@ -564,16 +640,32 @@ fn workers() -> bool {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
+                    // Except while a draw waits ([`boost`]).
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+                    };
+                    let base = base_priority(screens_only);
+                    // SAFETY: plain calls on our own thread.
+                    let me = u64::from(unsafe { GetCurrentThreadId() }) | (u64::from(screens_only) << 32);
+                    let set = |priority| {
+                        // SAFETY: a plain call on our own thread.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    };
+                    set(base);
                     loop {
                         let p = next(screens_only);
+                        if boosting() {
+                            // Set at every pipeline: a waiting draw may have
+                            // raised this thread during the last one.
+                            p.maker.store(me, Ordering::SeqCst);
+                            let waited = p.waiters.load(Ordering::SeqCst) > 0;
+                            if waited {
+                                told_boost();
+                            }
+                            set(if waited { THREAD_PRIORITY_NORMAL } else { base });
+                        }
                         p.make();
+                        p.maker.store(0, Ordering::SeqCst);
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
