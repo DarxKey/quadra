@@ -79,6 +79,14 @@ $settings = @{
     # A submission is sent by a thread of its own while the next one is prepared (trustno1 PR #1066,
     # from Biskwit/VIctory-reloaded; about 1 ms a frame less, switched in-run). -More @{ VICTORY_SUBMIT_SPLIT = '0' }: one thread, as before
     VICTORY_SUBMIT_SPLIT = '1'
+    # The graphics heap's twin in the card's memory, with what it needs beside the sending thread
+    # (copies at their place done in order) and what Darner has on with it: table entries brought
+    # up to date once a list, full waits left out when nothing wrote since the last one. Dense city,
+    # RTX 4090, 2026-12-03: Series X 1440p 36.8-37.3 ms a frame against 38.5-38.7, Series S
+    # 29.1-29.7 against 35.8-40.9. Not with VICTORY_TELL_AHEAD=1: with the twin the card takes
+    # half a second a frame.
+    VICTORY_HEAP_TWIN = '1'; VICTORY_PLACED_ORDER = '1'; VICTORY_TABLE_SAME = '1'
+    VICTORY_QUIET_WAITS = '1'; VICTORY_WAIT_SHARE = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
