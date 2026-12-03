@@ -269,12 +269,17 @@ pub(super) fn record(
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+    wait: bool,
 ) {
     let (first, after) = clamp_barriers(dst, before);
+    // (The first is the wait for every earlier shader write.)
+    let first = &first[usize::from(!wait)..];
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&first);
+        if !first.is_empty() {
+            l.ResourceBarrier(first);
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
