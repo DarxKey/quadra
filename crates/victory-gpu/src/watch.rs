@@ -1074,9 +1074,11 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let asking = std::time::Instant::now();
     for &(i, k, ..) in &runs {
         ask_run_all(&pieces[i..k], &mut asked, &mut written);
     }
+    told_cost(asking.elapsed(), &asked, &written);
     note_hot(&written);
     told_where(&pieces, &written);
     let mut j = journal_mut();
@@ -1091,14 +1093,89 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     j.ahead = asked;
 }
 
+fn ask_where() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_WHERE"))
+}
+
+/// The least-squares `x` of `sums` (of the products of the rows
+/// `[1, a, b, c, y]`): `y = x0 + x1 a + x2 b + x3 c`. `None` if the rows do
+/// not tell the four apart.
+fn fit(sums: &[[f64; 5]; 5]) -> Option<[f64; 4]> {
+    let mut m = [[0.0f64; 5]; 4];
+    for (r, row) in m.iter_mut().enumerate() {
+        row.copy_from_slice(&sums[r]);
+    }
+    for c in 0..4 {
+        let pivot = (c..4).max_by(|&a, &b| m[a][c].abs().total_cmp(&m[b][c].abs()))?;
+        if m[pivot][c].abs() < 1e-9 {
+            return None;
+        }
+        m.swap(c, pivot);
+        for r in 0..4 {
+            if r != c {
+                let f = m[r][c] / m[c][c];
+                for k in c..5 {
+                    m[r][k] -= f * m[c][k];
+                }
+            }
+        }
+    }
+    Some([m[0][4] / m[0][0], m[1][4] / m[1][1], m[2][4] / m[2][2], m[3][4] / m[3][3]])
+}
+
+/// With `VICTORY_ASK_WHERE=1`: what a submission's asking costs by what it
+/// is made of, fitted over 2,048 of them: microseconds for each call of the
+/// kernel, for each 64 KiB page it walks and for each page it finds written.
+fn told_cost(took: std::time::Duration, asked: &[(usize, usize)], written: &[(usize, u16)]) {
+    if !ask_where() {
+        return;
+    }
+    static SUMS: Mutex<(u64, [[f64; 5]; 5])> = Mutex::new((0, [[0.0; 5]; 5]));
+    let row = [
+        1.0,
+        asked.len() as f64,
+        asked.iter().map(|&(a, b)| (b - a) as f64).sum(),
+        written.len() as f64,
+        took.as_secs_f64() * 1e6,
+    ];
+    let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+    sums.0 += 1;
+    for a in 0..5 {
+        for b in 0..5 {
+            sums.1[a][b] += row[a] * row[b];
+        }
+    }
+    if sums.0 < 2048 {
+        return;
+    }
+    let (n, s) = std::mem::take(&mut *sums);
+    drop(sums);
+    let n = n as f64;
+    let x = fit(&s);
+    tracing::info!(
+        "what the submissions' askings cost (VICTORY_ASK_WHERE=1), per asking: {:.0} microseconds for {:.1} calls of the kernel          walking {:.0} pages of 64 KiB and finding {:.1} written; fitted: {}",
+        s[0][4] / n,
+        s[0][1] / n,
+        s[0][2] / n,
+        s[0][3] / n,
+        match x {
+            Some(x) => format!(
+                "{:.1} microseconds an asking, {:.2} a call, {:.3} a page walked, {:.2} a page found written",
+                x[0], x[1], x[2], x[3]
+            ),
+            None => "none".to_owned(),
+        }
+    );
+}
+
 /// `VICTORY_ASK_WHERE=1` (diagnostics, off by default): every 2,048 of the
 /// submissions' askings, a line saying how many 64 KiB pages they asked
 /// about and found written, and where the written lie, by 16 MiB of
 /// address: what memory a second twin ([`crate::heap_twin`]) or a notice
 /// from the title would take off the submitting thread.
 fn told_where(pieces: &[(usize, usize)], written: &[(usize, u16)]) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| crate::switch::on("VICTORY_ASK_WHERE")) {
+    if !ask_where() {
         return;
     }
     const REGION: usize = (16 << 20) / PAGE;
@@ -5267,6 +5344,24 @@ mod parts_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_fit_finds_what_each_part_costs() {
+        let mut sums = [[0.0f64; 5]; 5];
+        for (calls, pages, written) in [(1.0, 10.0, 0.0), (2.0, 50.0, 3.0), (3.0, 20.0, 9.0), (1.0, 80.0, 1.0), (4.0, 5.0, 2.0), (2.0, 33.0, 7.0)] {
+            let row = [1.0, calls, pages, written, 5.0 + 3.0 * calls + 0.5 * pages + 2.0 * written];
+            for a in 0..5 {
+                for b in 0..5 {
+                    sums[a][b] += row[a] * row[b];
+                }
+            }
+        }
+        let x = super::fit(&sums).unwrap();
+        for (got, want) in x.iter().zip([5.0, 3.0, 0.5, 2.0]) {
+            assert!((got - want).abs() < 1e-6, "{x:?}");
+        }
+        assert!(super::fit(&[[0.0; 5]; 5]).is_none());
+    }
+
     use super::*;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
