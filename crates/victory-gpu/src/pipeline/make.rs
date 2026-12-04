@@ -40,6 +40,9 @@ pub(crate) struct Pending {
     /// draws wait for it this moment ([`boost`]).
     maker: AtomicU64,
     waiters: AtomicU32,
+    /// Milliseconds its draws waited for it while the world was drawn
+    /// ([`play_budget`]).
+    play_waited: AtomicU64,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -176,6 +179,7 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             maker: AtomicU64::new(0),
             waiters: AtomicU32::new(0),
+            play_waited: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -250,8 +254,13 @@ fn wait_budget() -> Duration {
     })
 }
 
-/// The budget instead of [`wait_budget`] while the title draws the world
-/// (`VICTORY_PLAY_WAIT_MS`; unset: the same budget everywhere). In the
+/// What the draws of one pipeline wait for it in all, while the title draws
+/// the world (`VICTORY_PLAY_WAIT_MS`; unset: the frame's budget, as
+/// elsewhere). Once it is spent the pipeline's draws are dropped at once
+/// until a worker has made it: a frame held once for this long, not every
+/// frame of the compile. Graphics draws only: a compute pass the title runs
+/// once when a scene changes has no next frame to be drawn in (after
+/// trustno1's Darner, `DARNER_PIPELINE_DRAW_ONCE_MS`). In the
 /// owner's session of 3 December half of the 64 frames over 100 ms came
 /// right after a pipeline first seen in play, each waited for 360 to 460 ms;
 /// with less, what the pipeline draws comes a few frames late instead. While
@@ -434,10 +443,15 @@ fn told_boost() {
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let mut budget = if screen { screen_budget() } else { wait_budget() };
-    if !screen && let Some(play) = play_budget() {
+    let mut play = false;
+    if !screen && p.graphics.is_some() && let Some(most) = play_budget() {
         static SEEN: Mutex<(u64, u64, bool)> = Mutex::new((u64::MAX, 0, false));
         if in_play(&mut SEEN.lock().unwrap_or_else(|e| e.into_inner()), frame, crate::draw::drawn()) {
-            budget = budget.min(play);
+            play = true;
+            budget = budget.min(most.saturating_sub(Duration::from_millis(p.play_waited.load(Ordering::Relaxed))));
+            if budget.is_zero() {
+                return;
+            }
         }
     }
     if budget.is_zero() {
@@ -481,6 +495,9 @@ fn wait(p: &Pending, frame: u64) {
         boost(p, false);
     }
     let waited = started.elapsed().min(left);
+    if play {
+        p.play_waited.fetch_add((waited.as_millis() as u64).max(1), Ordering::Relaxed);
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
