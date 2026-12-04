@@ -1078,6 +1078,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         ask_run_all(&pieces[i..k], &mut asked, &mut written);
     }
     note_hot(&written);
+    told_where(&pieces, &written);
     let mut j = journal_mut();
     let now = next_asking();
     j.ahead_asked = now;
@@ -1088,6 +1089,68 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     j.kept = !asked.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = asked;
+}
+
+/// `VICTORY_ASK_WHERE=1` (diagnostics, off by default): every 2,048 of the
+/// submissions' askings, a line saying how many 64 KiB pages they asked
+/// about and found written, and where the written lie, by 16 MiB of
+/// address: what memory a second twin ([`crate::heap_twin`]) or a notice
+/// from the title would take off the submitting thread.
+fn told_where(pieces: &[(usize, usize)], written: &[(usize, u16)]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_ASK_WHERE")) {
+        return;
+    }
+    const REGION: usize = (16 << 20) / PAGE;
+    // Askings, pages asked, pages written, 4 KiB parts written; of each
+    // region, pages written and (asked) the pages asked about.
+    static SUMS: Mutex<([u64; 4], BTreeMap<usize, [u64; 2]>)> = Mutex::new(([0; 4], BTreeMap::new()));
+    let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+    sums.0[0] += 1;
+    for &(first, end) in pieces {
+        sums.0[1] += (end - first) as u64;
+        let mut at = first;
+        while at < end {
+            let next = ((at / REGION + 1) * REGION).min(end);
+            sums.1.entry(at / REGION).or_default()[1] += (next - at) as u64;
+            at = next;
+        }
+    }
+    for &(page, parts) in written {
+        sums.0[2] += 1;
+        sums.0[3] += u64::from(parts.count_ones());
+        sums.1.entry(page / REGION).or_default()[0] += 1;
+    }
+    if sums.0[0] < 2048 {
+        return;
+    }
+    let (all, regions) = std::mem::take(&mut *sums);
+    drop(sums);
+    let n = all[0] as f64;
+    let mut most: Vec<(usize, [u64; 2])> = regions.into_iter().collect();
+    most.sort_unstable_by_key(|(_, r)| std::cmp::Reverse(r[0]));
+    let twin = crate::heap_twin::range();
+    let lines: Vec<String> = most
+        .iter()
+        .take(24)
+        .map(|(region, r)| {
+            let at = region * REGION * PAGE;
+            format!(
+                "{at:#x}{}: {:.1} written of {:.1} asked",
+                if (at as u64) < twin[1] && (at + REGION * PAGE) as u64 > twin[0] { " (twin)" } else { "" },
+                r[0] as f64 / n,
+                r[1] as f64 / n
+            )
+        })
+        .collect();
+    tracing::info!(
+        "the submissions' askings (VICTORY_ASK_WHERE=1), per asking: {:.0} pages of 64 KiB asked about, {:.1} found written          ({:.1} parts of 4 KiB); {} regions of 16 MiB had any; the most written: {}",
+        all[1] as f64 / n,
+        all[2] as f64 / n,
+        all[3] as f64 / n,
+        most.iter().filter(|(_, r)| r[0] > 0).count(),
+        lines.join("; ")
+    );
 }
 
 /// `VICTORY_ASK_FIRST` (on by default since quadra21, `0` turns it off; with

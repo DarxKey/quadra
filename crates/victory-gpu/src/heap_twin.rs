@@ -122,6 +122,11 @@ static TWIN: OnceLock<Twin> = OnceLock::new();
 /// The twin's `[start, end)` for the quick look on hot paths (end 0: none).
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The twin's `[start, end)` of title memory (end 0: none).
+pub(crate) fn range() -> [u64; 2] {
+    [RANGE[0].load(Relaxed), RANGE[1].load(Relaxed)]
+}
+
 /// Since the last line: syncs, 4 KiB parts copied, microseconds, askings the
 /// kernel could not answer, microseconds of them asking; syncs left out
 /// (covered); 0; syncs that found theirs covered once they had the lock;
