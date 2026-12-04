@@ -250,6 +250,36 @@ fn wait_budget() -> Duration {
     })
 }
 
+/// The budget instead of [`wait_budget`] while the title draws the world
+/// (`VICTORY_PLAY_WAIT_MS`; unset: the same budget everywhere). In the
+/// owner's session of 3 December half of the 64 frames over 100 ms came
+/// right after a pipeline first seen in play, each waited for 360 to 460 ms;
+/// with less, what the pipeline draws comes a few frames late instead. While
+/// the title loads the whole budget stays, so the world's first frames find
+/// their pipelines.
+fn play_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis: u64 = std::env::var("VICTORY_PLAY_WAIT_MS").ok()?.trim().parse().ok()?;
+        tracing::info!(millis, "host pipeline wait budget per frame while the world is drawn (VICTORY_PLAY_WAIT_MS)");
+        Some(Duration::from_millis(millis))
+    })
+}
+
+/// Draws a frame from which the title is taken to draw the world.
+const PLAY_DRAWS: u64 = 2000;
+
+/// Whether the frames between the last frame that asked and `frame` had
+/// [`PLAY_DRAWS`] draws each or more; `drawn`: draws since the start.
+fn in_play(seen: &mut (u64, u64, bool), frame: u64, drawn: u64) -> bool {
+    if frame != seen.0 {
+        let frames = frame.saturating_sub(seen.0).max(1);
+        seen.2 = seen.0 != u64::MAX && drawn.saturating_sub(seen.1) / frames >= PLAY_DRAWS;
+        (seen.0, seen.1) = (frame, drawn);
+    }
+    seen.2
+}
+
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
@@ -403,7 +433,13 @@ fn told_boost() {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let mut budget = if screen { screen_budget() } else { wait_budget() };
+    if !screen && let Some(play) = play_budget() {
+        static SEEN: Mutex<(u64, u64, bool)> = Mutex::new((u64::MAX, 0, false));
+        if in_play(&mut SEEN.lock().unwrap_or_else(|e| e.into_inner()), frame, crate::draw::drawn()) {
+            budget = budget.min(play);
+        }
+    }
     if budget.is_zero() {
         return;
     }
@@ -708,6 +744,21 @@ fn drained() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_world_is_drawn_when_frames_have_thousands_of_draws() {
+        let mut seen = (u64::MAX, 0, false);
+        // The first frame that asks: not known yet.
+        assert!(!super::in_play(&mut seen, 10, 50_000));
+        // The same frame again: as it was.
+        assert!(!super::in_play(&mut seen, 10, 58_000));
+        // Loading: few draws a frame.
+        assert!(!super::in_play(&mut seen, 20, 60_000));
+        // The world: 6,000 a frame over five frames.
+        assert!(super::in_play(&mut seen, 25, 90_000));
+        assert!(super::in_play(&mut seen, 25, 90_100));
+        assert!(!super::in_play(&mut seen, 125, 100_000));
+    }
+
     use super::*;
 
     #[test]
