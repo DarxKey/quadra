@@ -3027,12 +3027,18 @@ fn host_texture_as(
         && let Some(t) = unsafe {
             let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
             if pc {
-                crate::pool::texture_pc(&host.device, (&raw const d).cast(), state)
+                // What the card's blocks have free first: memory the card
+                // has already (`crate::pool::texture_hole`).
+                match crate::pool::texture_hole(&host.device, (&raw const d).cast(), state) {
+                    Some(t) => Some((t, false)),
+                    None => crate::pool::texture_pc(&host.device, (&raw const d).cast(), state).map(|t| (t, true)),
+                }
             } else {
-                crate::pool::texture(&host.device, (&raw const d).cast(), state)
+                crate::pool::texture(&host.device, (&raw const d).cast(), state).map(|t| (t, false))
             }
         }
     {
+        let (t, pc) = t;
         if pc {
             note_in_pc(&host.device, &t);
         }

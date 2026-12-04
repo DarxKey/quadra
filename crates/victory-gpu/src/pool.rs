@@ -290,7 +290,8 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         let block = make();
-        if block.is_none() {
+        // (Not one that was not to be made: `texture_hole`.)
+        if block.is_none() && !NO_GROWTH.get() {
             self.retry_growth_at = now.saturating_add(500);
         }
         block
@@ -668,6 +669,68 @@ pub(crate) unsafe fn texture(
     unsafe { texture_in(&TEXTURES, heap_props, false, device, desc, state) }
 }
 
+/// Whether a texture that would go into the PC's memory, the card having no
+/// room, is cut from what the card's blocks have free if it fits there
+/// (`VICTORY_HOLES_FIRST=1`; off by default). The room test says no once the
+/// card's memory in use is at its budget, whatever lies free in the blocks:
+/// in the owner's session of 3 December 16,000 textures (1.4 GB) went into
+/// the PC's memory in 30 s with 1,952 MB free in blocks, and at the bench
+/// with a budget of 8 GB 12,000 (1.1 GB) with 1,273 MB free. A piece of a
+/// block there already takes no new memory of the card.
+fn holes_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HOLES_FIRST"))
+}
+
+/// Since the start: textures cut from the card's blocks instead of the PC's
+/// memory ([`holes_first`]), their bytes, and those that found no place.
+static HOLES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Like [`texture`], from the blocks there are alone: no block is made.
+/// `None` too with [`holes_first`] off.
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_hole(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    if !holes_first() {
+        return None;
+    }
+    let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    NO_GROWTH.set(true);
+    // SAFETY: caller's contract.
+    let made = unsafe { texture_in(&TEXTURES, heap_props, false, device, desc, state) };
+    NO_GROWTH.set(false);
+    match &made {
+        Some(_) => {
+            let n = HOLES[0].fetch_add(1, Ordering::Relaxed) + 1;
+            // SAFETY: the caller's description.
+            let bytes = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) }.SizeInBytes;
+            let mb = (HOLES[1].fetch_add(bytes, Ordering::Relaxed) + bytes) >> 20;
+            if n == 1 || n.is_multiple_of(1000) {
+                tracing::info!(
+                    so_far = n,
+                    mb,
+                    no_place = HOLES[2].load(Ordering::Relaxed),
+                    "textures cut from what the card's blocks had free, the card having no room (VICTORY_HOLES_FIRST=1), instead of the PC's memory"
+                );
+            }
+        }
+        None => {
+            HOLES[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    made
+}
+
+thread_local! {
+    /// This thread's [`texture_in`] makes no block ([`texture_hole`]).
+    static NO_GROWTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Like [`texture`], but backed by PC system memory (L0) when card VRAM is full.
 ///
 /// # Safety
@@ -718,9 +781,10 @@ unsafe fn texture_in(
         return None;
     }
     let ripe = if pc { Ripe::ALL } else { Ripe::now() };
+    let no_growth = NO_GROWTH.get();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
-        if pc && crate::residency::critical_commit() {
+        if no_growth || (pc && crate::residency::critical_commit()) {
             return None;
         }
         let desc = D3D12_HEAP_DESC {
