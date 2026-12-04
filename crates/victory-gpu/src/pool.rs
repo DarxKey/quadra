@@ -671,15 +671,18 @@ pub(crate) unsafe fn texture(
 
 /// Whether a texture that would go into the PC's memory, the card having no
 /// room, is cut from what the card's blocks have free if it fits there
-/// (`VICTORY_HOLES_FIRST=1`; off by default). The room test says no once the
+/// (on; `VICTORY_HOLES_FIRST=0` turns it off). The room test says no once the
 /// card's memory in use is at its budget, whatever lies free in the blocks:
 /// in the owner's session of 3 December 16,000 textures (1.4 GB) went into
 /// the PC's memory in 30 s with 1,952 MB free in blocks, and at the bench
 /// with a budget of 8 GB 12,000 (1.1 GB) with 1,273 MB free. A piece of a
 /// block there already takes no new memory of the card.
+/// On since eight minutes at the bench with a budget of 8 GB: 1 texture in
+/// the PC's memory against 91,000 (8.4 GB), the frame the same, 1,200 MB free
+/// in blocks against 1,660.
 fn holes_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_HOLES_FIRST"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOLES_FIRST").is_none_or(|v| v != "0"))
 }
 
 /// Since the start: textures cut from the card's blocks instead of the PC's
@@ -715,7 +718,7 @@ pub(crate) unsafe fn texture_hole(
                     so_far = n,
                     mb,
                     no_place = HOLES[2].load(Ordering::Relaxed),
-                    "textures cut from what the card's blocks had free, the card having no room (VICTORY_HOLES_FIRST=1), instead of the PC's memory"
+                    "textures cut from what the card's blocks had free, the card having no room (VICTORY_HOLES_FIRST=0: off), instead of the PC's memory"
                 );
             }
         }
