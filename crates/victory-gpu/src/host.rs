@@ -10992,6 +10992,10 @@ impl Meter {
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < line { "room" } else { "no room, new textures wait" }
                     );
+                    let [empty, resting, ranges, largest, count] = crate::pool::texture_room_parts();
+                    tracing::info!(
+                        "what lies free in texture blocks: {empty} MB of blocks with nothing in them, {resting} MB of pieces given                          back that rest, {ranges} MB in {count} free ranges of the other blocks (the largest {largest} MB)"
+                    );
                 }
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);

@@ -374,6 +374,27 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// What [`texture_room`] is made of, in MiB: blocks with nothing in them,
+/// pieces given back that still rest ([`REST`]), the free ranges of the
+/// other blocks, the largest of those ranges, and how many they are.
+pub(crate) fn texture_room_parts() -> [u64; 5] {
+    let pool = lock(&TEXTURES);
+    let (mut empty, mut ranges, mut largest, mut count) = (0, 0, 0, 0);
+    for block in pool.blocks.iter().flatten() {
+        if block.free.whole(BLOCK) {
+            empty += BLOCK;
+        } else {
+            for &len in block.free.0.values() {
+                ranges += len;
+                largest = largest.max(len);
+                count += 1;
+            }
+        }
+    }
+    let resting: u64 = pool.resting.iter().map(|(_, p)| p.len).sum();
+    [empty >> 20, resting >> 20, ranges >> 20, largest >> 20, count]
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
