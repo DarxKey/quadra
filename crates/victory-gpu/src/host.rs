@@ -3245,6 +3245,8 @@ struct Handoff {
     firsts: Vec<usize>,
     parts: Vec<usize>,
     take: Option<CardTake>,
+    /// Left for the sender to take ([`split_take`]).
+    late: Option<LateTake>,
     flown: bool,
     heaps: crate::descriptor::SyncedHeaps,
     /// The title's submission count its lists need in the graphics heap's
@@ -3252,14 +3254,55 @@ struct Handoff {
     twin_needed: u64,
 }
 
+/// What [`sender`] takes itself for a published submission ([`split_take`]):
+/// what [`Host::submit`] would have given `Host::card_take`, the placed
+/// copies' bytes for their references, and the plan for two queues.
+struct LateTake {
+    declared: Vec<Declared>,
+    picked: crate::picked::Ranges,
+    placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
+    probe: Option<two_queues::Probe>,
+    /// Whether steps were taken off it to the card, and how many lists it has.
+    steps: bool,
+    runs: usize,
+}
+
+/// Whether a published submission's take is made by [`sender`] too
+/// (`VICTORY_SPLIT_TAKE=1`, with [`split_send`]; unset: the submitting thread
+/// takes before it publishes, as before): what changed on the CPU sides of
+/// the copies in the card's memory, their bytes taken out, the placed copies'
+/// bytes put into their references. The submitting thread goes on with the
+/// next submission's head meanwhile (steps done on the card planned, flights
+/// looked at, the asking) and waits ahead of its refreshes until the one
+/// before is past its take ([`wait_taken`]): its refreshes write those CPU
+/// sides, nothing ahead of them does.
+///
+/// After l4zyL0bster/tidewalk (commit 38b7e54, `host/handover.rs`,
+/// `TIDEWALK_SEND_THREAD=1` with `TIDEWALK_SEND_GATE=narrow`,
+/// GPL-3.0-or-later), which hands the same over to its own sending thread.
+fn split_take() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_SPLIT_TAKE");
+        if on {
+            tracing::info!(
+                "a published submission's take of the CPU sides is made by the thread that sends it; the next one waits for it \
+                 ahead of its refreshes (VICTORY_SPLIT_TAKE=1, with VICTORY_SUBMIT_SPLIT)"
+            );
+        }
+        on
+    })
+}
+
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
 // thread that publishes it and then by the sender alone.
 unsafe impl Send for Handoff {}
 
 /// With [`split_send`]: the submissions published and not taken by [`sender`]
-/// yet, oldest first; how many were published, and how many sent.
-static SENDS: Mutex<(std::collections::VecDeque<Box<Handoff>>, u64, u64)> =
-    Mutex::new((std::collections::VecDeque::new(), 0, 0));
+/// yet, oldest first; how many were published, how many sent, and how many
+/// are past their take ([`taken`]).
+static SENDS: Mutex<(std::collections::VecDeque<Box<Handoff>>, u64, u64, u64)> =
+    Mutex::new((std::collections::VecDeque::new(), 0, 0, 0));
 static SENDS_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 /// The fence value of the last submission [`sender`] sent.
@@ -3309,6 +3352,26 @@ fn wait_sent() {
         sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
     }
     SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// [`sender`]: the submission it holds is past its take.
+fn taken() {
+    SENDS.lock().unwrap_or_else(|e| e.into_inner()).3 += 1;
+    SENDS_MOVED.notify_all();
+}
+
+/// Waits until every submission published so far is past its take
+/// ([`split_take`]; without it each was before it was published). The caller
+/// holds the submission lock; the sender takes without it.
+fn wait_taken() {
+    let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if sends.3 == sends.1 {
+        return;
+    }
+    let _waiting = crate::timeline::span("waiting for the take of the published submission before");
+    while sends.3 != sends.1 {
+        sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 /// The thread that sends published submissions ([`split_send`]), in order.
@@ -6419,7 +6482,24 @@ impl Host {
     fn send_published(&self, mut h: Handoff) {
         let began = std::time::Instant::now();
         let split = Split::begin();
-        let mut stage = crate::timeline::span("sending: copies in the card's memory");
+        let mut stage = crate::timeline::span("sending: the take");
+        // Left by the submitting thread ([`split_take`]): what it would have
+        // taken, in the order of this thread's sends; the next submission's
+        // refreshes wait for it.
+        if let Some(late) = h.late.take() {
+            h.take = self.card_take(&late.declared, &late.picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())));
+            if let Some(probe) = late.probe {
+                let finished = FINISHED.load(Ordering::Acquire);
+                two_queues::place(probe, h.number, h.take.is_some(), late.steps, late.runs, finished);
+            }
+            // The sends are taken: from here on the references hold what
+            // the copies in the lists put.
+            for (shadow, at, bytes) in late.placed {
+                shadow.placed_copy(at, &bytes);
+            }
+        }
+        taken();
+        stage.next("sending: copies in the card's memory");
         // The compare's results start from the beginning only when no plan
         // is out: until the flights sent so far have landed (those published
         // behind them have none yet, and only this thread sends them).
@@ -6446,7 +6526,7 @@ impl Host {
                 None => fail(format_args!("a published submission is not in the line (VICTORY_SUBMIT_SPLIT)")),
             }
         }
-        split.part(4);
+        split.part(SPLIT_SENDER[0]);
         stage.next("sending: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(h.heaps);
@@ -6460,7 +6540,7 @@ impl Host {
         // lists run (`crate::heap_twin`, `VICTORY_HEAP_TWIN`; nothing without).
         crate::heap_twin::sync(h.twin_needed);
         place_preludes(&mut h.lists, std::mem::take(&mut h.preludes));
-        split.part(15);
+        split.part(SPLIT_SENDER[1]);
         stage.next("sending: the lists");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
@@ -6498,7 +6578,7 @@ impl Host {
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
         }
         SENT_FENCE.store(h.fence, Ordering::Relaxed);
-        split.part(5);
+        split.part(SPLIT_SENDER[2]);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -6935,6 +7015,13 @@ impl Host {
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
+        // The gate: the one published before is past its take of the CPU
+        // sides, which the refreshes from here on write.
+        if publish && split_take() {
+            stage.next("submit: the take of the one before");
+            wait_taken();
+            split.part(SPLIT_GATE);
+        }
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -7000,7 +7087,14 @@ impl Host {
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
-        let (card, take) = if publish {
+        // (Or left to that thread, with what follows the take: [`split_take`].)
+        let leave = publish && split_take();
+        let mut left = None;
+        let mut probe = probe;
+        let (card, take) = if leave {
+            left = Some((declared.clone(), std::mem::take(&mut batch.placed), probe.take()));
+            (None, None)
+        } else if publish {
             (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
         } else {
             (self.card_before(&declared, &picked, flown), None)
@@ -7024,6 +7118,14 @@ impl Host {
             // any thread, signals a higher one.
             *submitted += 1;
             let back = crate::picked::with(declared, &picked.written);
+            let late = left.map(|(declared, placed, probe)| LateTake {
+                declared,
+                picked,
+                placed,
+                probe,
+                steps: own.is_some(),
+                runs: runs.len(),
+            });
             let mut texture_back_ranges = Vec::new();
             for list in runs {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
@@ -7041,6 +7143,7 @@ impl Host {
                 firsts,
                 parts,
                 take,
+                late,
                 flown,
                 heaps: heaps_synced,
                 twin_needed: crate::heap_twin::needed(runs),
@@ -9248,7 +9351,13 @@ impl std::hash::Hasher for AddressHash {
 /// end, the wait for the heaps' records. In every build: some forty clock
 /// reads a submission, for the frame line's split of the submitting thread
 /// ([`submit_split_line`]).
-static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static SPLIT: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+
+/// In [`SPLIT`], not the submitting thread's: its wait for the take of the one published before
+/// ([`wait_taken`]), and of [`sender`] the copies in the card's memory, the wait for the heaps'
+/// records and the sending.
+const SPLIT_GATE: usize = 16;
+const SPLIT_SENDER: [usize; 3] = [17, 18, 19];
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
@@ -9332,10 +9441,10 @@ impl Split {
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
-    let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    let ms: [f64; 20] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-    let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
+    let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15, SPLIT_GATE].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
         return;
     }
@@ -9370,6 +9479,18 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    let sender: f64 = SPLIT_SENDER.iter().map(|&i| ms[i]).sum();
+    if sender > 0.0 {
+        tracing::info!(
+            "the thread that sends prepared submissions, per frame, beside the submitting thread's: {:.1} ms for copies in the \
+             card's memory, {:.1} waiting for the heaps' records and the twin, {:.1} sending the lists; the submitting thread \
+             waited {:.1} ms of its own for the take of the one before (VICTORY_SPLIT_TAKE)",
+            ms[SPLIT_SENDER[0]],
+            ms[SPLIT_SENDER[1]],
+            ms[SPLIT_SENDER[2]],
+            ms[SPLIT_GATE],
+        );
+    }
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(
