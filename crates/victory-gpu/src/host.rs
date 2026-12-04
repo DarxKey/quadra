@@ -8223,11 +8223,12 @@ impl HostList {
         }
     }
 
-    /// A draw or dispatch being prepared writes title texture `resource`
-    /// through unordered access: if it is of a kind copied back
+    /// The list writes title texture `resource`, through a shader's unordered
+    /// access (`shader`) or as a render target, by a copy or a resolve: if it
+    /// is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
-    pub(crate) fn texture_written(&self, resource: crate::object::This) {
-        if !crate::texback::wanted(resource) {
+    pub(crate) fn texture_written(&self, resource: crate::object::This, shader: bool) {
+        if !crate::texback::wanted(resource, shader) {
             return;
         }
         let mut deferred = self.deferred();

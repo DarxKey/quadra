@@ -8,8 +8,10 @@
 //! the title read those two kinds), and boats sank.
 //!
 //! For textures of the kinds in `VICTORY_TEXTURE_BACK` (comma-separated
-//! `<width>x<height>f<format>`; unset or `1`: the four water formats found by
-//! the upstream trace; `0`: none), a list in which shaders write one copies it
+//! `<width>x<height>f<format>`, `f*` for any format; unset or `1`: the four
+//! water formats found by the upstream trace; `0`: none), a list in which
+//! shaders write one through unordered access (for a kind with `+` before it,
+//! also one that draws into it, copies or resolves into it) copies it
 //! into a read-back buffer of ours when it closes, and once the list has run
 //! the texels are tiled into the texture's title memory in the console's
 //! layout, as the console's GPU would have left them.
@@ -26,21 +28,59 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::object::This;
 
-/// The kinds copied back: (width, height, format).
-fn kinds() -> &'static [(u64, u32, u32)] {
-    static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
+/// In a kind's place for the format: any.
+const ANY: u32 = u32::MAX;
+
+/// A kind copied back: width, height, format, and whether however written
+/// (not only by shaders through unordered access).
+type Kind = (u64, u32, u32, bool);
+
+/// Whether `kind`, written by a shader's unordered access (`shader`) or
+/// otherwise, is one of `kinds`.
+fn among(kinds: &[Kind], kind: (u64, u32, u32), shader: bool) -> bool {
+    kinds.iter().any(|&(w, h, f, however)| (w, h) == (kind.0, kind.1) && (f == ANY || f == kind.2) && (shader || however))
+}
+
+/// `VICTORY_BACK_TELL=1`: the kinds of textures the card writes or the title
+/// copies into a buffer, and how, each time their count doubles. A texture
+/// the title reads on the CPU that is not copied back shows as a kind written
+/// rarely (the phone's photographs were saved black: found with this).
+pub(crate) fn told(how: &'static str, resource: This) {
+    static TELL: OnceLock<bool> = OnceLock::new();
+    if !*TELL.get_or_init(|| std::env::var_os("VICTORY_BACK_TELL").is_some_and(|v| v != "0")) {
+        return;
+    }
+    let Some((width, height, format)) = crate::resource::texture_kind(resource) else { return };
+    static SEEN: Mutex<Option<std::collections::HashMap<(&'static str, u64, u32, u32), u64>>> = Mutex::new(None);
+    let times = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let n = seen.get_or_insert_with(Default::default).entry((how, width, height, format)).or_insert(0);
+        *n += 1;
+        *n
+    };
+    if times.is_power_of_two() {
+        tracing::info!(how, width, height, format, times, "a kind of texture written on the card (VICTORY_BACK_TELL=1)");
+    }
+}
+
+/// The kinds copied back.
+fn kinds() -> &'static [Kind] {
+    static KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
     KINDS.get_or_init(|| {
         const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
         let list = match std::env::var("VICTORY_TEXTURE_BACK").as_deref() {
             Ok("1") | Err(_) => DEFAULT.to_owned(),
             Ok(spec) => spec.to_owned(),
         };
-        let kinds: Vec<(u64, u32, u32)> = list
+        let kinds: Vec<Kind> = list
             .split(',')
             .filter_map(|k| {
-                let (size, format) = k.trim().split_once('f')?;
+                let k = k.trim();
+                let however = k.starts_with('+');
+                let (size, format) = k.trim_start_matches('+').split_once('f')?;
                 let (w, h) = size.split_once('x')?;
-                Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
+                let format = if format == "*" { ANY } else { format.parse().ok()? };
+                Some((w.parse().ok()?, h.parse().ok()?, format, however))
             })
             .collect();
         if !kinds.is_empty() {
@@ -50,11 +90,12 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     })
 }
 
-/// Whether title texture `resource` is of a kind copied back.
-pub(crate) fn wanted(resource: This) -> bool {
+/// Whether title texture `resource`, written by a shader's unordered access
+/// (`shader`) or otherwise, is of a kind copied back.
+pub(crate) fn wanted(resource: This, shader: bool) -> bool {
     let kinds = kinds();
     !kinds.is_empty()
-        && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+        && crate::resource::texture_kind(resource).is_some_and(|k| among(kinds, k, shader))
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
@@ -252,6 +293,18 @@ pub(crate) fn land(back: &Back) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kind_with_any_format_takes_every_format_of_its_size() {
+        let kinds = [(256, 256, 41, false), (960, 536, ANY, true)];
+        assert!(among(&kinds, (256, 256, 41), true));
+        assert!(!among(&kinds, (256, 256, 28), true));
+        assert!(among(&kinds, (960, 536, 28), true));
+        assert!(among(&kinds, (960, 536, 87), false));
+        assert!(!among(&kinds, (536, 960, 28), true));
+        // A kind without `+` is copied back only when shaders wrote it.
+        assert!(!among(&kinds, (256, 256, 41), false));
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {
