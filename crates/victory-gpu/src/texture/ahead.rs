@@ -311,11 +311,22 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        let staging = &job.staging;
+        {
+            let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            // After `listed` times out, a draw list can keep and refresh this
+            // staging buffer: it clears `once` before refreshing under this
+            // lock, and its refresh is not to be marked clean here. Only the
+            // one-shot upload still is (Darner cc3a00d, PR #104 of tyr0nsur).
+            if staging.once.load(Relaxed) {
+                staging.uploaded.store(true, Relaxed);
+                staging.dirty.store(false, Relaxed);
+                *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) =
+                    last.hash.map(|hash| (staging.first, hash));
+            }
+        }
         job.copy.ahead.store(DONE, Relaxed);
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        BYTES.fetch_sub(staging.read as u64, Relaxed);
     }
     for job in &jobs {
         let us = job.asked.elapsed().as_micros() as u64;
