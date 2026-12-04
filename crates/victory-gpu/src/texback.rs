@@ -9,7 +9,8 @@
 //!
 //! For textures of the kinds in `VICTORY_TEXTURE_BACK` (comma-separated
 //! `<width>x<height>f<format>`, `f*` for any format; unset or `1`: the four
-//! water formats found by the upstream trace; `0`: none), a list in which
+//! water formats found by the upstream trace and the phone's photograph;
+//! `0`: none), a list in which
 //! shaders write one through unordered access (for a kind with `+` before it,
 //! also one that draws into it, copies or resolves into it) copies it
 //! into a read-back buffer of ours when it closes, and once the list has run
@@ -67,7 +68,10 @@ pub(crate) fn told(how: &'static str, resource: This) {
 fn kinds() -> &'static [Kind] {
     static KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+        // The last one is the phone's photograph: an R8G8B8A8 target the title
+        // draws once per shot and encodes as a JPEG on the CPU (it saved
+        // black pictures; run of 4 December with VICTORY_BACK_TELL=1).
+        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36,+960x536f28";
         let list = match std::env::var("VICTORY_TEXTURE_BACK").as_deref() {
             Ok("1") | Err(_) => DEFAULT.to_owned(),
             Ok(spec) => spec.to_owned(),
