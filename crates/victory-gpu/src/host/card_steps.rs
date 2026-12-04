@@ -652,7 +652,10 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+    if shadow.in_place() {
+        return Err("its host copy is the title's memory in place");
+    }
+    if (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
     }
     Ok(shadow)
@@ -991,7 +994,18 @@ impl Host {
             let from = match held.get(&(src, len)) {
                 Some(from) => from.clone(),
                 None => {
-                    let from = holder(&writers, src, src + len)?;
+                    // (Told apart for the refusals' line: what no flight writes the CPU could read.)
+                    let from = holder(&writers, src, src + len).map_err(|why| {
+                        if touches(written, src, src + len) {
+                            return why;
+                        }
+                        match why {
+                            "its host copy is the title's memory in place" => "its host copy is the title's memory in place, and no flight writes it",
+                            "no host copy holds all of it" => "no host copy holds all of it, and no flight writes it",
+                            "no host copy of it" => "no host copy of it, and no flight writes it",
+                            why => why,
+                        }
+                    })?;
                     held.insert((src, len), from.clone());
                     from
                 }
