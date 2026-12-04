@@ -116,6 +116,19 @@ fn placed_reads() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_READS"))
 }
 
+/// Whether a step done on the card may read title memory in place (`crate::inplace`) that no
+/// flight writes (`VICTORY_CARD_STEPS_IN_PLACE=1`; off: the submission is refused, "its host
+/// copy is the title's memory in place", and waits until the flights have landed). The buffer
+/// of such memory is the title's own bytes, so the card's copy out of it reads what the CPU's
+/// fill would have read, at the time the console's card would.
+///
+/// With [`placed_reads`] this was the one reason left for refusals in the city (Series X
+/// profile, run DX175 of 2026-12-05): 0.1 submissions a frame, each a wait of 20 to 40 ms.
+fn read_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_IN_PLACE"))
+}
+
 /// Fills of `does` that stand behind a copy at its place, read nothing but bytes it writes and
 /// would have to be done on the card (flights write what the copy reads or writes, or what
 /// the fill reads): they are made to read the same bytes where the copy takes them from.
@@ -638,7 +651,10 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
-fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+///
+/// `in_place`: title memory in place (`crate::inplace`) holds it too, if no
+/// writer writes it ([`read_in_place`]): its buffer is the title's bytes.
+fn holder(writers: &[Writer], from: usize, to: usize, in_place: bool) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
     for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
         match (&w.shadow, found) {
@@ -652,7 +668,7 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() {
+    if shadow.in_place() && !(in_place && found.is_none()) {
         return Err("its host copy is the title's memory in place");
     }
     if (from as u64) < start || to as u64 > start + len {
@@ -995,7 +1011,8 @@ impl Host {
                 Some(from) => from.clone(),
                 None => {
                     // (Told apart for the refusals' line: what no flight writes the CPU could read.)
-                    let from = holder(&writers, src, src + len).map_err(|why| {
+                    let quiet = read_in_place() && !touches(written, src, src + len);
+                    let from = holder(&writers, src, src + len, quiet).map_err(|why| {
                         if touches(written, src, src + len) {
                             return why;
                         }
@@ -1026,7 +1043,7 @@ impl Host {
             let at = number as u64;
             let to = match does[i] {
                 Does::Copy { .. } => {
-                    let to = holder(&writers, dst, dst + len)?;
+                    let to = holder(&writers, dst, dst + len, false)?;
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
@@ -1624,7 +1641,7 @@ mod tests {
     #[test]
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
-        assert!(holder(&writers, 104, 120).is_err());
+        assert!(holder(&writers, 104, 120, false).is_err());
     }
 
     /// Reads are all before writes, between two buffers and within one, and
