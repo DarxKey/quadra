@@ -511,15 +511,19 @@ impl Work for Job {
         let Job::Lists(queue, recordings) = self else {
             return vec![self];
         };
-        let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+        // (A recording translated in parts is that many lists of ours, in order.)
+        let backs: Vec<Vec<This>> = recordings.iter().map(|r| r.backs()).collect();
         // When the title submitted them, for the graphics heap's twin.
         if crate::heap_twin::active() {
-            for (r, &l) in recordings.iter().zip(&lists) {
-                if let Some(host) = crate::list::host_list_held(l) {
-                    host.twin_seq.store(r.twin_seq.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+            for (r, backs) in recordings.iter().zip(&backs) {
+                for &l in backs {
+                    if let Some(host) = crate::list::host_list_held(l) {
+                        host.twin_seq.store(r.twin_seq.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
             }
         }
+        let lists: Vec<This> = backs.into_iter().flatten().collect();
         let jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
