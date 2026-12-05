@@ -3697,7 +3697,7 @@ impl HostHeap {
                 LISTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let kept_raw = raw(&kept);
                 if crate::asked_for!("VICTORY_LISTED_SAME") {
-                    listed_same(words, kept_raw.map_or(0, |p| p as usize), listed.texture);
+                    listed_same(words, &view, kept_raw.map_or(0, |p| p as usize), listed.texture);
                 }
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
                 (at, twin, stride_word, listed, kept_raw)
@@ -7364,8 +7364,11 @@ impl Copies {
 /// the ones a recording of the frame before had; the same three for the
 /// other views (buffers'); and those whose record was seen in the frame with
 /// another host resource. (The same resource is not yet the same view for a
-/// buffer, whose views are windows of one host copy: an upper bound.)
-static SAME: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// buffer, whose views are windows of one host copy: an upper bound.) Then,
+/// by what the title described instead of by the record (the title writes
+/// its descriptors anew): textures' made already in the frame and in the
+/// frame before, and the others'.
+static SAME: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
 /// The records views were made from in this frame and in the one before, with
 /// the host resource each viewed.
@@ -7373,10 +7376,24 @@ static SAME: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::Ato
 static SAME_SEEN: Mutex<[std::collections::BTreeMap<[u32; 3], usize>; 2]> =
     Mutex::new([std::collections::BTreeMap::new(), std::collections::BTreeMap::new()]);
 
-fn listed_same(words: [u32; 3], resource: usize, texture: bool) {
+/// As [`SAME_SEEN`], by the view the title described.
+static SAME_VIEWS: Mutex<[std::collections::BTreeMap<View, usize>; 2]> =
+    Mutex::new([std::collections::BTreeMap::new(), std::collections::BTreeMap::new()]);
+
+fn listed_same(words: [u32; 3], view: &View, resource: usize, texture: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     let base = if texture { 0 } else { 3 };
     SAME[base].fetch_add(1, Relaxed);
+    {
+        let mut seen = SAME_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let by = if texture { 7 } else { 9 };
+        if seen[1].get(view) == Some(&resource) {
+            SAME[by + 1].fetch_add(1, Relaxed);
+        }
+        if seen[0].insert(view.clone(), resource) == Some(resource) {
+            SAME[by].fetch_add(1, Relaxed);
+        }
+    }
     let mut seen = SAME_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen[1].get(&words) == Some(&resource) {
         SAME[base + 2].fetch_add(1, Relaxed);
@@ -7401,6 +7418,11 @@ pub(crate) fn listed_frame() {
     let [now, before] = &mut *seen;
     std::mem::swap(now, before);
     now.clear();
+    drop(seen);
+    let mut seen = SAME_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let [now, before] = &mut *seen;
+    std::mem::swap(now, before);
+    now.clear();
 }
 
 /// For the frame-rate line: [`LISTED`] per frame.
@@ -7411,16 +7433,20 @@ pub(crate) fn listed_line(frames: f64) {
          another recording {went:.1} times and found its views at rest {found:.1} times (VICTORY_LIST_VIEWS_REST)"
     );
     if crate::asked_for!("VICTORY_LISTED_SAME") {
-        let s = [0, 1, 2, 3, 4, 5, 6].map(|i| SAME[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+        let s: [f64; 11] = std::array::from_fn(|i| SAME[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
         tracing::info!(
-            "of the views made per frame (VICTORY_LISTED_SAME): textures' {:.0}, {:.0} made already in the frame, {:.0} in the frame              before; others' {:.0}, {:.0} already in the frame, {:.0} in the frame before; {:.0} of a record seen with another resource",
+            "of the views made per frame (VICTORY_LISTED_SAME): textures' {:.0}, {:.0} made already in the frame, {:.0} in the frame              before; others' {:.0}, {:.0} already in the frame, {:.0} in the frame before; {:.0} of a record seen with another resource; by what the title described:              textures' {:.0} already in the frame, {:.0} in the frame before, others' {:.0} and {:.0}",
             s[0],
             s[1],
             s[2],
             s[3],
             s[4],
             s[5],
-            s[6]
+            s[6],
+            s[7],
+            s[8],
+            s[9],
+            s[10]
         );
     }
 }
