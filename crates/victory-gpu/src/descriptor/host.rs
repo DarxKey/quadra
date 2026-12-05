@@ -3649,14 +3649,28 @@ impl HostHeap {
         }
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
-            if views.is_none() {
-                *views = Some(ListViews::new()?);
+            if views.as_ref().is_none_or(|v| v.recording != recording) {
+                LISTED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut next = if list_views_rest_on() {
+                    let found = rest_and_take(views.take(), recording);
+                    if found.as_ref().is_some_and(|v| v.recording == recording) {
+                        LISTED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    found
+                } else {
+                    views.take()
+                };
+                let mut next = match next.take() {
+                    Some(next) => next,
+                    None => ListViews::new()?,
+                };
+                if next.recording != recording {
+                    next.recording = recording;
+                    next.made.clear();
+                }
+                *views = Some(next);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
-                views.made.clear();
-            }
             let twins = self.twins.get(index as usize).is_some();
             // (Looked up once when it is there, which it is for all but the
             // first table of a recording that holds it.)
@@ -3680,10 +3694,12 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
+                LISTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let kept_raw = raw(&kept);
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
                 (at, twin, stride_word, listed, kept_raw)
             };
+            LISTED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.copy_from(index, views.slot(made_at));
             if made_twin && twins {
                 self.copy_from(self.raw + index, views.slot(made_at + 1));
@@ -7191,6 +7207,91 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Of [`HostHeap::make_listed`], since the last frame-rate line: views made,
+/// descriptors copied, times a thread went over to another recording, and of
+/// those the times that recording's views were at rest ([`RESTING`]).
+static LISTED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The views of recordings no thread is translating now, by the recording,
+/// and those of none (their heaps, for the next recording).
+///
+/// Why: the views were a thread's and of one recording, forgotten when the
+/// thread went over to another. The threads that translate lists take the
+/// lists' pieces as they come, 440 pieces of 210 lists a frame: a list's
+/// next piece mostly found its views forgotten or with another thread, and
+/// made them again, a seventh of those threads' time (profile DX207:
+/// `make_twinned` 13%, most of it making buffer views). Here a thread that
+/// leaves a recording puts its views to rest, and the thread that goes on
+/// with the recording takes them (`VICTORY_LIST_VIEWS_REST=0`: forgotten, as
+/// before).
+struct Resting(Mutex<(std::collections::BTreeMap<u64, ListViews>, Vec<ListViews>)>);
+
+// SAFETY: descriptor heaps (free-threaded) and views nobody uses, behind a
+// lock; a recording is translated by one thread at a time.
+unsafe impl Send for Resting {}
+// SAFETY: as above.
+unsafe impl Sync for Resting {}
+
+static RESTING: Resting = Resting(Mutex::new((std::collections::BTreeMap::new(), Vec::new())));
+
+/// Recordings whose views rest at most: past it the oldest's are forgotten.
+const RESTED: usize = 64;
+
+fn list_views_rest_on() -> bool {
+    crate::toggled!("VICTORY_LIST_VIEWS_REST")
+}
+
+/// Puts `left` (a thread's views, of the recording it leaves) to rest and
+/// gives those of `recording` if they rest, else a heap nobody uses, if
+/// there is one.
+fn rest_and_take(left: Option<ListViews>, recording: u64) -> Option<ListViews> {
+    let mut resting = RESTING.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(left) = left {
+        if left.recording == 0 {
+            resting.1.push(left);
+        } else if let Some(mut other) = resting.0.insert(left.recording, left) {
+            // (Two threads had made views for it: one set is enough.)
+            other.recording = 0;
+            resting.1.push(other);
+        }
+    }
+    if let Some(found) = resting.0.remove(&recording) {
+        return Some(found);
+    }
+    if resting.0.len() > RESTED
+        && let Some((_, mut oldest)) = resting.0.pop_first()
+    {
+        oldest.recording = 0;
+        return Some(oldest);
+    }
+    resting.1.pop()
+}
+
+/// The thread leaves the recording it translated ([`RESTING`]).
+pub(crate) fn list_views_rest() {
+    if !list_views_rest_on() {
+        return;
+    }
+    LIST_VIEWS.with(|views| {
+        if let Some(left) = views.borrow_mut().take() {
+            let spare = rest_and_take(Some(left), 0);
+            // (Nothing rests for recording 0: a heap nobody uses, back.)
+            if let Some(spare) = spare {
+                RESTING.0.lock().unwrap_or_else(|e| e.into_inner()).1.push(spare);
+            }
+        }
+    });
+}
+
+/// For the frame-rate line: [`LISTED`] per frame.
+pub(crate) fn listed_line(frames: f64) {
+    let [made, copied, went, found] = [0, 1, 2, 3].map(|i| LISTED[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "views of lists' tables per frame (VICTORY_LIST_VIEWS): {made:.0} made, {copied:.0} descriptors copied; a thread went over to \
+         another recording {went:.1} times and found its views at rest {found:.1} times (VICTORY_LIST_VIEWS_REST)"
+    );
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.

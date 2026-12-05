@@ -11117,6 +11117,7 @@ impl Meter {
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
+        crate::descriptor::host::listed_line(frames);
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
