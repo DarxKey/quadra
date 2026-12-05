@@ -685,6 +685,10 @@ static CARD_IDLE: [[std::sync::atomic::AtomicU64; 3]; 4] = [const { [const { std
 /// before it, with the microseconds before and after it.
 static CARD_LONG: [[std::sync::atomic::AtomicU64; 5]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 3];
 
+/// The sends of lists to the queue by when in the frame they went: in steps
+/// of 4 ms from the present (the last: 28 ms and later).
+static CARD_WHEN: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
 /// For [`CARD_LONG`]: when the last present began ([`now_us`]) and the sends
 /// since.
 static CARD_FRAME: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -787,6 +791,18 @@ fn card_clock_line(frames: f64, ms: f64) {
         c[3][0],
         c[3][1] / 1000.0,
         c[3][2] / 1000.0,
+    );
+    let w: [f64; 8] = std::array::from_fn(|i| CARD_WHEN[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "the sends to the queue per frame, by when after the present, in steps of 4 ms (the last: 28 ms and later): {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
+        w[0],
+        w[1],
+        w[2],
+        w[3],
+        w[4],
+        w[5],
+        w[6],
+        w[7]
     );
     let l: [[f64; 5]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| CARD_LONG[i][k].swap(0, Ordering::Relaxed) as f64));
     let per = |us: f64, n: f64| if n > 0.0 { us / 1000.0 / n } else { 0.0 };
@@ -5295,6 +5311,8 @@ impl Host {
     /// ends here ([`CARD_CLOCK_US`]).
     fn card_sent(&self, place: usize) {
         let nth = CARD_FRAME[1].fetch_add(1, Ordering::Relaxed);
+        let after = now_us().saturating_sub(CARD_FRAME[0].load(Ordering::Relaxed));
+        CARD_WHEN[(after / 4000).min(7) as usize].fetch_add(1, Ordering::Relaxed);
         let Some(clock) = self.card_clock() else {
             return;
         };
