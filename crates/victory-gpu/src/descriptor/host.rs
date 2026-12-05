@@ -3658,7 +3658,13 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
+            // (Looked up once when it is there, which it is for all but the
+            // first table of a recording that holds it.)
+            let raw = |kept: &Kept| kept.as_ref().map(windows::core::Interface::as_raw);
+            let found = views.made.get(&words).map(|m| (m.at, m.twin, m.stride_word, m.listed, raw(&m.kept)));
+            let (made_at, made_twin, stride_word, listed, kept_raw) = if let Some(found) = found {
+                found
+            } else {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
@@ -3674,19 +3680,27 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
+                let kept_raw = raw(&kept);
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
-            }
-            let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                (at, twin, stride_word, listed, kept_raw)
+            };
+            self.copy_from(index, views.slot(made_at));
+            if made_twin && twins {
+                self.copy_from(self.raw + index, views.slot(made_at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
-            self.write_stride(index, made.stride_word);
-            self.keep(index, made.kept.clone());
-            Some(made.listed)
+            self.write_stride(index, stride_word);
+            // A reference more is taken only when the slot viewed another
+            // resource: a table's slots view the same ones dispatch after
+            // dispatch, and counting a reference of a resource all the
+            // translating threads use was 3.6% of their time (profile DX207).
+            // (`VICTORY_KEEP_SAME=0`: counted every time, as before.)
+            if !(crate::toggled!("VICTORY_KEEP_SAME") && self.keeps(index, kept_raw)) {
+                self.keep(index, views.made[&words].kept.clone());
+            }
+            Some(listed)
         })
     }
 
@@ -3740,6 +3754,17 @@ impl HostHeap {
             null_buffer_view(self.at(self.raw + index));
             self.put(self.raw + index);
         }
+    }
+
+    /// Whether slot `index` views `resource` already ([`HostHeap::keep`]
+    /// would change nothing); true as well for a slot nothing is kept for.
+    fn keeps(&self, index: u32, resource: Option<*mut std::ffi::c_void>) -> bool {
+        use windows::core::Interface;
+        let Some(slot) = self.kept.get(index as usize) else {
+            return true;
+        };
+        let slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().map(Interface::as_raw) == resource
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
