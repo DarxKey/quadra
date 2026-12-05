@@ -266,6 +266,37 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// call ([`in_order`]) and the microseconds the title waited before them.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Since the last line of the log, of the recordings translated to their
+/// end: the sums over the frames of the longest translation of a frame and
+/// of the latest end after the title submitted it (microseconds); the sum of
+/// those delays over all recordings, how many ended more than a millisecond
+/// after they were submitted, how many took more than 2 and more than 5 ms
+/// to translate, how many ended after they were submitted at all, and the
+/// streams not translated yet of the recordings at their submission.
+///
+/// Why: at the end of a frame the thread that prepares submissions waits
+/// 7-8 ms for lists not translated yet, and more threads do not shorten it
+/// (series DX201-205): whether that is one long recording, which one thread
+/// translates from end to end, or many that begin late.
+static LONG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// The longest translation and the latest end of this frame ([`LONG`]).
+static LONG_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The recording of this frame that took longest: the microseconds, and its
+/// calls, draws, indirect executions and dispatches; and their sums over the
+/// frames since the last line.
+static LONGEST: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+static LONGEST_SUM: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A frame was shown ([`LONG`]).
+pub(crate) fn frame() {
+    for i in 0..2 {
+        LONG[i].fetch_add(LONG_NOW[i].swap(0, Relaxed), Relaxed);
+    }
+    let longest = std::mem::take(&mut *held(&LONGEST));
+    for (sum, n) in LONGEST_SUM.iter().zip(&longest[1..]) {
+        sum.fetch_add(*n, Relaxed);
+    }
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -283,6 +314,12 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// For [`LONG`]: the microseconds its translation took so far, and when
+    /// the title submitted it (`crate::host::now_us`; 0: not yet).
+    spent: AtomicU64,
+    submitted_at: AtomicU64,
+    /// Its calls translated so far: all, draws, indirect executions, dispatches.
+    made: [AtomicU64; 4],
 }
 
 #[derive(Default)]
@@ -312,6 +349,9 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            spent: AtomicU64::new(0),
+            submitted_at: AtomicU64::new(0),
+            made: [const { AtomicU64::new(0) }; 4],
         }
     }
 
@@ -383,8 +423,26 @@ impl Recording {
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
+        let took = began.elapsed().as_micros() as u64;
         STATS[0].fetch_add(calls, Relaxed);
-        STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        STATS[1].fetch_add(took, Relaxed);
+        self.spent.fetch_add(took, Relaxed);
+        let mut kinds = [calls, 0, 0, 0];
+        let mut i = 0;
+        while i < stream.len() {
+            let op = stream[i] & 0xffff;
+            if op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 {
+                kinds[1] += 1;
+            } else if op == Plain::EXECUTE_INDIRECT as u64 {
+                kinds[2] += 1;
+            } else if op == Plain::DISPATCH as u64 {
+                kinds[3] += 1;
+            }
+            i += 1 + (stream[i] >> 16) as usize;
+        }
+        for (made, n) in self.made.iter().zip(kinds) {
+            made.fetch_add(n, Relaxed);
+        }
         closed
     }
 
@@ -406,6 +464,28 @@ impl Recording {
             drop(inner);
             give_back(kept);
             STATS[2].fetch_add(1, Relaxed);
+            let spent = self.spent.load(Relaxed);
+            let at = self.submitted_at.load(Relaxed);
+            let late = if at == 0 { 0 } else { crate::host::now_us().saturating_sub(at) };
+            LONG_NOW[0].fetch_max(spent, Relaxed);
+            {
+                let mut longest = held(&LONGEST);
+                if spent > longest[0] {
+                    *longest = [
+                        spent,
+                        self.made[0].load(Relaxed),
+                        self.made[1].load(Relaxed),
+                        self.made[2].load(Relaxed),
+                        self.made[3].load(Relaxed),
+                    ];
+                }
+            }
+            LONG_NOW[1].fetch_max(late, Relaxed);
+            LONG[2].fetch_add(late, Relaxed);
+            LONG[3].fetch_add(u64::from(late > 1000), Relaxed);
+            LONG[4].fetch_add(u64::from(spent > 2000), Relaxed);
+            LONG[5].fetch_add(u64::from(spent > 5000), Relaxed);
+            LONG[6].fetch_add(u64::from(at != 0), Relaxed);
             // (Not in the tests, which have no line.)
             #[cfg(test)]
             let _ = crate::queue::line_moved;
@@ -502,6 +582,13 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             front.close();
             front.submitted = true;
             let recording = front.recording.clone();
+            if let Some(r) = &recording
+                && !r.done()
+            {
+                r.submitted_at.store(crate::host::now_us(), Relaxed);
+                let inner = held(&r.inner);
+                LONG[7].fetch_add(inner.handed - inner.translated, Relaxed);
+            }
             if seq != 0
                 && let Some(r) = &recording
             {
@@ -529,6 +616,26 @@ pub(crate) fn line(frames: f64) {
         s[4] * frames,
         s[5] / 1000.0,
         in_order()
+    );
+    let l: Vec<f64> = LONG.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "of the lists translated per frame: the longest took {:.1} ms to translate and the latest ended {:.1} ms after the title          submitted it; {:.1} ended after their submission, {:.1} more than 1 ms after ({:.1} ms summed), with {:.1} pieces of theirs          not translated at the submission; {:.1} took more than 2 ms, {:.1} more than 5 ms",
+        l[0] / 1000.0,
+        l[1] / 1000.0,
+        l[6],
+        l[3],
+        l[2] / 1000.0,
+        l[7],
+        l[4],
+        l[5]
+    );
+    let m: Vec<f64> = LONGEST_SUM.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "the list that took longest to translate, per frame: {:.0} calls, {:.0} draws, {:.0} indirect executions, {:.0} dispatches",
+        m[0],
+        m[1],
+        m[2],
+        m[3]
     );
 }
 
