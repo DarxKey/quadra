@@ -676,6 +676,19 @@ static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::at
 /// thread that holds the submission lock was working.
 static CARD_IDLE: [[std::sync::atomic::AtomicU64; 3]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 4];
 
+/// Where in the frame the stretches longer than 3 ms ([`CARD_IDLE`]) lie:
+/// how many ended at the frame's first, second, third, fourth-to-sixth and a
+/// later send; how many ended at each place that sends (the cards' fetches
+/// of a relay, a card's fetch, the sending thread, the submit, its groups);
+/// and how many began after the frame's present, with the microseconds from
+/// the present to their beginning and to their end, then how many began
+/// before it, with the microseconds before and after it.
+static CARD_LONG: [[std::sync::atomic::AtomicU64; 5]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 3];
+
+/// For [`CARD_LONG`]: when the last present began ([`now_us`]) and the sends
+/// since.
+static CARD_FRAME: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -710,7 +723,7 @@ struct CardClock {
     fence: ID3D12Fence,
     /// Signals sent so far; and, while the card has reached the last of
     /// them, since when and what [`worked`] said then.
-    state: Mutex<(u64, Option<(std::time::Instant, u64)>)>,
+    state: Mutex<(u64, Option<(std::time::Instant, u64, u64)>)>,
     sent: std::sync::Condvar,
 }
 
@@ -744,7 +757,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 == target && state.1.is_none() {
-            state.1 = Some((std::time::Instant::now(), worked()));
+            state.1 = Some((std::time::Instant::now(), worked(), now_us()));
         }
     }
 }
@@ -761,7 +774,7 @@ fn card_clock_line(frames: f64, ms: f64) {
     );
     let c: [[f64; 3]; 4] = std::array::from_fn(|i| std::array::from_fn(|k| CARD_IDLE[i][k].swap(0, Ordering::Relaxed) as f64 / frames));
     tracing::info!(
-        "the stretches with nothing of ours queued, per frame, by their length: up to 0.2 ms {:.1} ({:.1} ms, {:.1} behind us),          up to 1 ms {:.1} ({:.1} ms, {:.1} behind us), up to 3 ms {:.2} ({:.1} ms, {:.1} behind us), longer {:.2} ({:.1} ms, {:.1}          behind us)",
+        "the stretches with nothing of ours queued, per frame, by their length: up to 0.2 ms {:.1} ({:.1} ms, {:.1} behind us), up to 1 ms {:.1} ({:.1} ms, {:.1} behind us), up to 3 ms {:.2} ({:.1} ms, {:.1} behind us), longer {:.2} ({:.1} ms, {:.1} behind us)",
         c[0][0],
         c[0][1] / 1000.0,
         c[0][2] / 1000.0,
@@ -775,7 +788,34 @@ fn card_clock_line(frames: f64, ms: f64) {
         c[3][1] / 1000.0,
         c[3][2] / 1000.0,
     );
+    let l: [[f64; 5]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| CARD_LONG[i][k].swap(0, Ordering::Relaxed) as f64));
+    let per = |us: f64, n: f64| if n > 0.0 { us / 1000.0 / n } else { 0.0 };
+    tracing::info!(
+        "the longer ones, per frame: ended at the frame's first send {:.2}, second {:.2}, third {:.2}, fourth to sixth {:.2}, later {:.2}; ended by a relay's fetch {:.2}, a card's fetch {:.2}, the sending thread {:.2}, the submit {:.2}, its groups {:.2}; {:.2} began after the present ({:.1} ms after it, ended {:.1} ms after it), {:.2} before it ({:.1} ms before, ended {:.1} ms after)",
+        l[0][0] / frames,
+        l[0][1] / frames,
+        l[0][2] / frames,
+        l[0][3] / frames,
+        l[0][4] / frames,
+        l[1][0] / frames,
+        l[1][1] / frames,
+        l[1][2] / frames,
+        l[1][3] / frames,
+        l[1][4] / frames,
+        l[2][0] / frames,
+        per(l[2][1], l[2][0]),
+        per(l[2][2], l[2][0]),
+        l[2][3] / frames,
+        per(l[2][4], l[2][3]),
+        // The end of those that began before the present is not kept apart:
+        // their whole length less the part before it.
+        per(CARD_LONG_AFTER.swap(0, Ordering::Relaxed) as f64, l[2][3]),
+    );
 }
+
+/// For [`CARD_LONG`]: of the stretches that began before the present, the
+/// microseconds after it.
+static CARD_LONG_AFTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
 /// refreshes (microseconds, bytes hashed), since the last frame-rate line.
@@ -5253,7 +5293,8 @@ impl Host {
     /// Lists of ours just went to the queue: the clock's signal goes
     /// behind them, and an idle stretch of the card, if one was under way,
     /// ends here ([`CARD_CLOCK_US`]).
-    fn card_sent(&self) {
+    fn card_sent(&self, place: usize) {
+        let nth = CARD_FRAME[1].fetch_add(1, Ordering::Relaxed);
         let Some(clock) = self.card_clock() else {
             return;
         };
@@ -5261,7 +5302,7 @@ impl Host {
         state.0 += 1;
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
-        if let Some((since, worked_then)) = state.1.take() {
+        if let Some((since, worked_then, began)) = state.1.take() {
             let idle = since.elapsed().as_micros() as u64;
             let behind = worked().saturating_sub(worked_then).min(idle);
             CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
@@ -5271,6 +5312,21 @@ impl Host {
             CARD_IDLE[class][0].fetch_add(1, Ordering::Relaxed);
             CARD_IDLE[class][1].fetch_add(idle, Ordering::Relaxed);
             CARD_IDLE[class][2].fetch_add(behind, Ordering::Relaxed);
+            if class == 3 {
+                CARD_LONG[0][[0, 1, 2, 3, 3, 3].get(nth as usize).copied().unwrap_or(4)].fetch_add(1, Ordering::Relaxed);
+                CARD_LONG[1][place].fetch_add(1, Ordering::Relaxed);
+                let present = CARD_FRAME[0].load(Ordering::Relaxed);
+                let now = now_us();
+                if began >= present {
+                    CARD_LONG[2][0].fetch_add(1, Ordering::Relaxed);
+                    CARD_LONG[2][1].fetch_add(began - present, Ordering::Relaxed);
+                    CARD_LONG[2][2].fetch_add(now.saturating_sub(present), Ordering::Relaxed);
+                } else {
+                    CARD_LONG[2][3].fetch_add(1, Ordering::Relaxed);
+                    CARD_LONG[2][4].fetch_add(present - began, Ordering::Relaxed);
+                    CARD_LONG_AFTER.fetch_add(now.saturating_sub(present), Ordering::Relaxed);
+                }
+            }
         }
         drop(state);
         clock.sent.notify_one();
@@ -5962,7 +6018,7 @@ impl Host {
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
-                self.card_sent();
+                self.card_sent(0);
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
                 fence.SetEventOnCompletion(sent, event)?;
@@ -6259,7 +6315,7 @@ impl Host {
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    self.card_sent();
+                    self.card_sent(1);
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
@@ -6602,7 +6658,7 @@ impl Host {
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
-        self.card_sent();
+        self.card_sent(2);
         if let Err(e) = signalled {
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
         }
@@ -7238,7 +7294,7 @@ impl Host {
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
-            self.card_sent();
+            self.card_sent(3);
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -7287,7 +7343,7 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
-                self.card_sent();
+                self.card_sent(4);
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
@@ -11455,6 +11511,8 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        CARD_FRAME[0].store(now_us(), Ordering::Relaxed);
+        CARD_FRAME[1].store(0, Ordering::Relaxed);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
