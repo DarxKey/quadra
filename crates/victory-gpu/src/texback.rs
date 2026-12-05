@@ -180,8 +180,10 @@ pub(crate) struct Back {
 }
 
 /// Read-back buffers whose pixels have landed, by their size, for the next
-/// texture of that size (`VICTORY_BACK_POOL=0`: each makes its own, as
-/// before).
+/// texture of that size (`VICTORY_BACK_POOL=1`; off: each makes its own).
+/// Off since series DX214-217: the translating threads' time fell 3.5%, but
+/// the frame was 1.5 ms longer in both pairs, with twice the submissions
+/// refused for the card's steps.
 ///
 /// Why: every texture copied back made a committed buffer of its own, a call
 /// into the kernel at each, some twenty a frame from the threads that
@@ -200,7 +202,7 @@ static POOL: Pool = Pool(Mutex::new(std::collections::BTreeMap::new()));
 const POOLED: usize = 32;
 
 fn pooled() -> bool {
-    crate::toggled!("VICTORY_BACK_POOL")
+    crate::asked_for!("VICTORY_BACK_POOL")
 }
 
 /// A read-back buffer of `size` bytes: one kept, else a new one.
