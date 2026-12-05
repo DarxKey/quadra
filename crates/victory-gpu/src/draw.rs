@@ -679,6 +679,8 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// For [`State::tables`]: kept for its memory.
+    copies: crate::descriptor::host::Copies,
 }
 
 impl Drop for State {
@@ -5014,6 +5016,9 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            // The descriptors the list's views are copied from, gathered
+            // and copied at the end of the table.
+            let mut copies = std::mem::take(&mut self.copies);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -5022,7 +5027,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, &mut copies)
                 {
                     let kind = group
                         .entry(k)
@@ -5114,6 +5119,8 @@ impl State {
                     }
                 }
             }
+            copies.done(host);
+            self.copies = copies;
             made.push((slot, first * 32));
         }
         made

@@ -3643,7 +3643,7 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32, copies: &mut Copies) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3700,9 +3700,9 @@ impl HostHeap {
                 (at, twin, stride_word, listed, kept_raw)
             };
             LISTED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.copy_from(index, views.slot(made_at));
+            copies.put(self, index, views.slot(made_at));
             if made_twin && twins {
-                self.copy_from(self.raw + index, views.slot(made_at + 1));
+                copies.put(self, self.raw + index, views.slot(made_at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
@@ -3718,6 +3718,32 @@ impl HostHeap {
             }
             Some(listed)
         })
+    }
+
+    /// As [`HostHeap::copy_from`] for the slots from `to` on, each from its
+    /// own slot in `from`: one call for all of them.
+    fn copy_run(&self, to: u32, from: &[D3D12_CPU_DESCRIPTOR_HANDLE]) {
+        #[cfg(feature = "diagnostics")]
+        for k in 0..from.len() {
+            if let Some(written) = self.written.get(to as usize + k) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let Some(host) = host() else { return };
+        let (start, size) = (self.cpu(to), from.len() as u32);
+        // SAFETY: slots of our heap, and as many of the thread's heap; the
+        // sources' sizes left out are 1 each.
+        unsafe {
+            host.device.CopyDescriptors(
+                1,
+                &start,
+                Some(&size),
+                size,
+                from.as_ptr(),
+                None,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            )
+        };
     }
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
@@ -7128,11 +7154,11 @@ mod tests {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x1234, rec, s0).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0, &mut Copies::default()).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
-        assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0 + 3, &mut Copies::default()).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
     }
 }
@@ -7224,8 +7250,9 @@ static LISTED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::A
 /// made them again, a seventh of those threads' time (profile DX207:
 /// `make_twinned` 13%, most of it making buffer views). Here a thread that
 /// leaves a recording puts its views to rest, and the thread that goes on
-/// with the recording takes them (`VICTORY_LIST_VIEWS_REST=0`: forgotten, as
-/// before).
+/// with the recording takes them (`VICTORY_LIST_VIEWS_REST=1`; off: forgotten, as
+/// before). Off: series DX218-221 found a recording's views at rest 0.1 times
+/// a frame; the 33,000 views made a frame are each recording's own.
 struct Resting(Mutex<(std::collections::BTreeMap<u64, ListViews>, Vec<ListViews>)>);
 
 // SAFETY: descriptor heaps (free-threaded) and views nobody uses, behind a
@@ -7240,7 +7267,7 @@ static RESTING: Resting = Resting(Mutex::new((std::collections::BTreeMap::new(),
 const RESTED: usize = 64;
 
 fn list_views_rest_on() -> bool {
-    crate::toggled!("VICTORY_LIST_VIEWS_REST")
+    crate::asked_for!("VICTORY_LIST_VIEWS_REST")
 }
 
 /// Puts `left` (a thread's views, of the recording it leaves) to rest and
@@ -7283,6 +7310,47 @@ pub(crate) fn list_views_rest() {
             }
         }
     });
+}
+
+/// Descriptors [`HostHeap::make_listed`] has to copy into a heap's slots,
+/// gathered while the slots follow one another and copied in one call
+/// ([`Copies::done`]; `VICTORY_LISTED_RUNS=0`: one call for each, as before).
+///
+/// Why: a table's slots are copied one after another from the views the list
+/// made, 92,000 calls a frame for 5,700 tables (run DX219).
+#[derive(Default)]
+pub(crate) struct Copies {
+    /// Two runs: the slots' and their raw twins', which lie elsewhere in the
+    /// heap. Of each the first slot and where its slots are copied from.
+    runs: [(u32, Vec<D3D12_CPU_DESCRIPTOR_HANDLE>); 2],
+}
+
+impl Copies {
+    fn put(&mut self, heap: &HostHeap, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if !crate::toggled!("VICTORY_LISTED_RUNS") {
+            return heap.copy_from(to, from);
+        }
+        let run = &mut self.runs[usize::from(to >= heap.raw && heap.raw != 0)];
+        if !run.1.is_empty() && run.0 + run.1.len() as u32 != to {
+            heap.copy_run(run.0, &run.1);
+            run.1.clear();
+        }
+        if run.1.is_empty() {
+            run.0 = to;
+        }
+        run.1.push(from);
+    }
+
+    /// Copies what was gathered, into `heap`, whose slots they are. Before
+    /// anything reads the slots, or the views they are copied from go.
+    pub(crate) fn done(&mut self, heap: &HostHeap) {
+        for run in &mut self.runs {
+            if !run.1.is_empty() {
+                heap.copy_run(run.0, &run.1);
+                run.1.clear();
+            }
+        }
+    }
 }
 
 /// For the frame-rate line: [`LISTED`] per frame.
