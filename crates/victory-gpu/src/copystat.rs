@@ -1420,7 +1420,9 @@ pub(crate) fn log(frames: f64) {
             .collect();
         tracing::info!("  the card's time by command and the one before it in its list (timing run), per frame: {}", text.join(", "));
     }
-    for (what, (n, us, longest)) in by.into_iter().take(40) {
+    // `VICTORY_GPU_TIMES_LINES=<n>`: so many of the heaviest (40 unless set).
+    let lines = std::env::var("VICTORY_GPU_TIMES_LINES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(40);
+    for (what, (n, us, longest)) in by.into_iter().take(lines) {
         tracing::info!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
             us as f64 / 1e3 / frames,
