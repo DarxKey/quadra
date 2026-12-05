@@ -11553,6 +11553,7 @@ impl Host {
     ) -> Option<bool> {
         CARD_FRAME[0].store(now_us(), Ordering::Relaxed);
         CARD_FRAME[1].store(0, Ordering::Relaxed);
+        crate::descriptor::host::listed_frame();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

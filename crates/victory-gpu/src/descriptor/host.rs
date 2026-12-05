@@ -3696,6 +3696,9 @@ impl HostHeap {
                 };
                 LISTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let kept_raw = raw(&kept);
+                if crate::asked_for!("VICTORY_LISTED_SAME") {
+                    listed_same(words, kept_raw.map_or(0, |p| p as usize), listed.texture);
+                }
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
                 (at, twin, stride_word, listed, kept_raw)
             };
@@ -7354,6 +7357,52 @@ impl Copies {
     }
 }
 
+/// Of the views [`HostHeap::make_listed`] made since the last frame-rate
+/// line (`VICTORY_LISTED_SAME=1`; a lock for each view made, so off unless
+/// asked for): textures' made, of those the ones another recording had made
+/// in the same frame from the same record and of the same host resource, and
+/// the ones a recording of the frame before had; the same three for the
+/// other views (buffers'); and those whose record was seen in the frame with
+/// another host resource. (The same resource is not yet the same view for a
+/// buffer, whose views are windows of one host copy: an upper bound.)
+static SAME: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// The records views were made from in this frame and in the one before, with
+/// the host resource each viewed.
+#[allow(clippy::type_complexity)]
+static SAME_SEEN: Mutex<[std::collections::BTreeMap<[u32; 3], usize>; 2]> =
+    Mutex::new([std::collections::BTreeMap::new(), std::collections::BTreeMap::new()]);
+
+fn listed_same(words: [u32; 3], resource: usize, texture: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let base = if texture { 0 } else { 3 };
+    SAME[base].fetch_add(1, Relaxed);
+    let mut seen = SAME_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen[1].get(&words) == Some(&resource) {
+        SAME[base + 2].fetch_add(1, Relaxed);
+    }
+    match seen[0].insert(words, resource) {
+        Some(was) if was == resource => {
+            SAME[base + 1].fetch_add(1, Relaxed);
+        }
+        Some(_) => {
+            SAME[6].fetch_add(1, Relaxed);
+        }
+        None => {}
+    }
+}
+
+/// A frame was shown ([`SAME_SEEN`]).
+pub(crate) fn listed_frame() {
+    if !crate::asked_for!("VICTORY_LISTED_SAME") {
+        return;
+    }
+    let mut seen = SAME_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let [now, before] = &mut *seen;
+    std::mem::swap(now, before);
+    now.clear();
+}
+
 /// For the frame-rate line: [`LISTED`] per frame.
 pub(crate) fn listed_line(frames: f64) {
     let [made, copied, went, found] = [0, 1, 2, 3].map(|i| LISTED[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
@@ -7361,6 +7410,19 @@ pub(crate) fn listed_line(frames: f64) {
         "views of lists' tables per frame (VICTORY_LIST_VIEWS): {made:.0} made, {copied:.0} descriptors copied; a thread went over to \
          another recording {went:.1} times and found its views at rest {found:.1} times (VICTORY_LIST_VIEWS_REST)"
     );
+    if crate::asked_for!("VICTORY_LISTED_SAME") {
+        let s = [0, 1, 2, 3, 4, 5, 6].map(|i| SAME[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "of the views made per frame (VICTORY_LISTED_SAME): textures' {:.0}, {:.0} made already in the frame, {:.0} in the frame              before; others' {:.0}, {:.0} already in the frame, {:.0} in the frame before; {:.0} of a record seen with another resource",
+            s[0],
+            s[1],
+            s[2],
+            s[3],
+            s[4],
+            s[5],
+            s[6]
+        );
+    }
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
