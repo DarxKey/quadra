@@ -179,6 +179,57 @@ pub(crate) struct Back {
     ticket: Arc<Ticket>,
 }
 
+/// Read-back buffers whose pixels have landed, by their size, for the next
+/// texture of that size (`VICTORY_BACK_POOL=0`: each makes its own, as
+/// before).
+///
+/// Why: every texture copied back made a committed buffer of its own, a call
+/// into the kernel at each, some twenty a frame from the threads that
+/// translate lists: 3.7% of their time (profile DX207). The title copies back
+/// the same few textures every frame, so the sizes are a handful.
+struct Pool(Mutex<std::collections::BTreeMap<u64, Vec<ID3D12Resource>>>);
+
+// SAFETY: buffers (free-threaded) nobody uses, behind a lock.
+unsafe impl Send for Pool {}
+// SAFETY: as above.
+unsafe impl Sync for Pool {}
+
+static POOL: Pool = Pool(Mutex::new(std::collections::BTreeMap::new()));
+
+/// Kept of a size at most.
+const POOLED: usize = 32;
+
+fn pooled() -> bool {
+    crate::toggled!("VICTORY_BACK_POOL")
+}
+
+/// A read-back buffer of `size` bytes: one kept, else a new one.
+fn buffer_of(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+    if pooled()
+        && let Some(buffer) = POOL.0.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&size).and_then(Vec::pop)
+    {
+        return Some(buffer);
+    }
+    host.read_back_buffer(size)
+}
+
+impl Drop for Back {
+    /// The list that wrote the buffer has run or never will (its deferred
+    /// work is let go only then): the buffer is free for another.
+    fn drop(&mut self) {
+        if !pooled() {
+            return;
+        }
+        // SAFETY: a live buffer of ours.
+        let size = unsafe { self.buffer.GetDesc() }.Width;
+        let mut pool = POOL.0.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = pool.entry(size).or_default();
+        if kept.len() < POOLED {
+            kept.push(self.buffer.clone());
+        }
+    }
+}
+
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
@@ -222,7 +273,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = buffer_of(host, total.max(1))?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
