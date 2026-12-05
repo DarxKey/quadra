@@ -7314,7 +7314,8 @@ pub(crate) fn list_views_rest() {
 
 /// Descriptors [`HostHeap::make_listed`] has to copy into a heap's slots,
 /// gathered while the slots follow one another and copied in one call
-/// ([`Copies::done`]; `VICTORY_LISTED_RUNS=0`: one call for each, as before).
+/// ([`Copies::done`]; `VICTORY_LISTED_RUNS=1`; off: one call for each). Off:
+/// series DX222-225 found the translating threads' time the same with it.
 ///
 /// Why: a table's slots are copied one after another from the views the list
 /// made, 92,000 calls a frame for 5,700 tables (run DX219).
@@ -7327,7 +7328,7 @@ pub(crate) struct Copies {
 
 impl Copies {
     fn put(&mut self, heap: &HostHeap, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
-        if !crate::toggled!("VICTORY_LISTED_RUNS") {
+        if !crate::asked_for!("VICTORY_LISTED_RUNS") {
             return heap.copy_from(to, from);
         }
         let run = &mut self.runs[usize::from(to >= heap.raw && heap.raw != 0)];
