@@ -670,6 +670,12 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// newer sent; the next send ends that idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// The stretches in which the card had nothing of ours queued
+/// ([`CARD_CLOCK_US`]), by how long each was (up to 0.2, 1 and 3 ms, and
+/// longer): how many, their microseconds, and of those the ones in which the
+/// thread that holds the submission lock was working.
+static CARD_IDLE: [[std::sync::atomic::AtomicU64; 3]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 4];
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -752,6 +758,22 @@ fn card_clock_line(frames: f64, ms: f64) {
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
+    );
+    let c: [[f64; 3]; 4] = std::array::from_fn(|i| std::array::from_fn(|k| CARD_IDLE[i][k].swap(0, Ordering::Relaxed) as f64 / frames));
+    tracing::info!(
+        "the stretches with nothing of ours queued, per frame, by their length: up to 0.2 ms {:.1} ({:.1} ms, {:.1} behind us),          up to 1 ms {:.1} ({:.1} ms, {:.1} behind us), up to 3 ms {:.2} ({:.1} ms, {:.1} behind us), longer {:.2} ({:.1} ms, {:.1}          behind us)",
+        c[0][0],
+        c[0][1] / 1000.0,
+        c[0][2] / 1000.0,
+        c[1][0],
+        c[1][1] / 1000.0,
+        c[1][2] / 1000.0,
+        c[2][0],
+        c[2][1] / 1000.0,
+        c[2][2] / 1000.0,
+        c[3][0],
+        c[3][1] / 1000.0,
+        c[3][2] / 1000.0,
     );
 }
 
@@ -5240,8 +5262,15 @@ impl Host {
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         if let Some((since, worked_then)) = state.1.take() {
-            CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-            CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+            let idle = since.elapsed().as_micros() as u64;
+            let behind = worked().saturating_sub(worked_then).min(idle);
+            CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+            CARD_CLOCK_US[1].fetch_add(behind, Ordering::Relaxed);
+            // By how long it stood: up to 0.2, 1, 3 ms and longer.
+            let class = [200, 1000, 3000].iter().position(|&us| idle < us).unwrap_or(3);
+            CARD_IDLE[class][0].fetch_add(1, Ordering::Relaxed);
+            CARD_IDLE[class][1].fetch_add(idle, Ordering::Relaxed);
+            CARD_IDLE[class][2].fetch_add(behind, Ordering::Relaxed);
         }
         drop(state);
         clock.sent.notify_one();
