@@ -689,6 +689,11 @@ static CARD_LONG: [[std::sync::atomic::AtomicU64; 5]; 3] = [const { [const { std
 /// of 4 ms from the present (the last: 28 ms and later).
 static CARD_WHEN: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
+/// By when in the frame, in [`CARD_WHEN`]'s steps: the microseconds the
+/// thread that holds the submission lock worked (each stretch counted where
+/// it began), the title's submit calls and the lists in them.
+static WORKED_WHEN: [[std::sync::atomic::AtomicU64; 8]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 3];
+
 /// For [`CARD_LONG`]: when the last present began ([`now_us`]) and the sends
 /// since.
 static CARD_FRAME: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -705,6 +710,9 @@ fn working(on: bool) -> bool {
     let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
     if since != 0 {
         WORKING[0].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+        // By when in the frame it began ([`CARD_WHEN`]'s steps).
+        let after = since.saturating_sub(CARD_FRAME[0].load(Ordering::Relaxed) + 1);
+        WORKED_WHEN[0][(after / 4000).min(7) as usize].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
     }
     since != 0
 }
@@ -803,6 +811,14 @@ fn card_clock_line(frames: f64, ms: f64) {
         w[5],
         w[6],
         w[7]
+    );
+    let k: [[f64; 8]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| WORKED_WHEN[i][j].swap(0, Ordering::Relaxed) as f64 / frames));
+    let row = |r: &[f64; 8], by: f64| r.iter().map(|v| format!("{:.1}", v / by)).collect::<Vec<_>>().join(" ");
+    tracing::info!(
+        "in the same steps, per frame: the submitting thread worked {} ms; the title's submit calls {}; their lists {}",
+        row(&k[0], 1000.0),
+        row(&k[1], 1.0),
+        row(&k[2], 1.0)
     );
     let l: [[f64; 5]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| CARD_LONG[i][k].swap(0, Ordering::Relaxed) as f64));
     let per = |us: f64, n: f64| if n > 0.0 { us / 1000.0 / n } else { 0.0 };
@@ -6925,6 +6941,11 @@ impl Host {
         }
         let was_working = working(true);
         submitting(1, runs.len());
+        {
+            let step = (now_us().saturating_sub(CARD_FRAME[0].load(Ordering::Relaxed)) / 4000).min(7) as usize;
+            WORKED_WHEN[1][step].fetch_add(1, Ordering::Relaxed);
+            WORKED_WHEN[2][step].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        }
         // The round of the heaps' records asked for when the title submitted
         // these lists, if that is known (`crate::heap_marks`, 0: not).
         let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
