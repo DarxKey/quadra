@@ -1284,6 +1284,10 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// The formats outside its family it was made castable to
+    /// (`crate::formatviews`): shader views in them are views of it
+    /// (`crate::descriptor::host` `fits`). Empty for most.
+    casts: Box<[u32]>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1515,44 +1519,25 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// all zeros from a first stage that held light (run 88).
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
+/// With `crate::formatviews` a view of a pair its table casts is a view of
+/// the written texture itself ([`cast_at`]), and has no texture of its own
+/// (unless one was made for that memory before).
 #[cfg(windows)]
 pub(crate) fn alias_of(this: This) -> Option<This> {
     use std::sync::atomic::Ordering::Relaxed;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if this.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
-    {
+    let whole = alias_rule()?;
+    if this.is_null() {
         return None;
     }
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole =
-        *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"));
     let r = resource(this);
-    // A level count of 0 asks for a full chain: not counted here.
-    let one = |d: &ResourceDesc| {
-        d.dimension != BUFFER
-            && d.mip_levels >= 1
-            && d.depth_or_array_size >= 1
-            && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
-            && d.sample_count <= 1
-    };
-    if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
+    if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one_texture(&r.desc, whole) {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))? as This;
     let o = resource(other);
-    const DEPTH: u32 = 0x2;
-    let same = one(&o.desc)
-        && o.desc.dimension == r.desc.dimension
-        && o.desc.width == r.desc.width
-        && o.desc.height == r.desc.height
-        && o.desc.mip_levels == r.desc.mip_levels
-        && o.desc.depth_or_array_size == r.desc.depth_or_array_size
-        && o.desc.flags & DEPTH == 0
-        && target_format(o.desc.format) == o.desc.format
-        && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
+    let same = same_shape(&o.desc, &r.desc, whole);
     if !same && r.desc.sample_count <= 1 {
         // What shaders wrote there is on the card in the other texture; this
         // one is filled from title memory, which they never reached. Each
@@ -1578,6 +1563,115 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         }
     }
     same.then_some(other)
+}
+
+/// Whether views placed in the memory of a texture the host writes, in
+/// another format, read that texture ([`alias_of`], [`cast_at`]):
+/// `VICTORY_ALIAS_COPY`, read once. `None`: they do not (`=0`); else
+/// whether textures of several levels or layers count (not with `=1`).
+#[cfg(windows)]
+fn alias_rule() -> Option<bool> {
+    static RULE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *RULE.get_or_init(|| match std::env::var_os("VICTORY_ALIAS_COPY") {
+        Some(v) if v == "0" => None,
+        Some(v) if v == "1" => Some(false),
+        _ => Some(true),
+    })
+}
+
+/// Whether `d` describes a texture of a counted level chain and layers and
+/// one sample (a level count of 0 asks for a full chain: not counted here);
+/// unless `whole`, of one level and one layer only ([`alias_rule`]).
+#[cfg(windows)]
+fn one_texture(d: &ResourceDesc, whole: bool) -> bool {
+    d.dimension != BUFFER
+        && d.mip_levels >= 1
+        && d.depth_or_array_size >= 1
+        && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
+        && d.sample_count <= 1
+}
+
+/// Whether a texture the host writes, described by `written`, and a view's
+/// texture placed in its memory, described by `read`, have the same
+/// dimension, size, levels and layers and uncompressed texels of one width
+/// ([`alias_of`], [`cast_at`]).
+#[cfg(windows)]
+fn same_shape(written: &ResourceDesc, read: &ResourceDesc, whole: bool) -> bool {
+    const DEPTH: u32 = 0x2;
+    one_texture(written, whole)
+        && written.dimension == read.dimension
+        && written.width == read.width
+        && written.height == read.height
+        && written.mip_levels == read.mip_levels
+        && written.depth_or_array_size == read.depth_or_array_size
+        && written.flags & DEPTH == 0
+        && target_format(written.format) == written.format
+        && element(written.format).is_some_and(|e| e.1 == 1 && Some(e) == element(read.format))
+}
+
+/// Why a shader view placed in the memory of a texture the host writes, in
+/// a format the pair table casts that texture's format to
+/// (`crate::formatviews`), is left to the copy ([`cast_at`]).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Left {
+    /// A shape [`alias_of`] would not take either.
+    Shape,
+    /// The texture's host copy is not castable to the format (the host
+    /// refused it so, or it was made before format views were on).
+    NotCastable,
+}
+
+/// For a shader view placed at `address` with the resource description
+/// `desc` (words), in `format` (the view's, a title format): the title
+/// texture the host writes there, if the pair table casts its format to
+/// `format` (`crate::formatviews`). `Ok`: that texture, whose host copy
+/// (made now if it is not: whether it is castable is known only once it is
+/// made) is castable to `format`, of the shape [`alias_of`] takes: the view
+/// is a view of it. `Err`: why the view is left to the copy. `None`: no
+/// such pair at that address, or format views are off.
+/// From the community fork gamingwithhomie/larp (`cast_at`, GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn cast_at(address: u64, desc: &[u32; 14], format: u32) -> Option<Result<This, Left>> {
+    let format = pc_format(format);
+    // (Most placed views are of no pair: they take no lock here.)
+    if !crate::formatviews::read_side(format) || !crate::formatviews::on() {
+        return None;
+    }
+    let whole = alias_rule()?;
+    // SAFETY: 56 bytes in the description's layout.
+    let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let written = {
+        // Under the table's lock: a texture leaves it before it is freed.
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let written = *targets.get(&address)? as This;
+        let w = &resource(written).desc;
+        if !crate::formatviews::pair(pc_format(w.format), format) {
+            return None;
+        }
+        if !fills(&read) || !one_texture(&read, whole) || !same_shape(w, &read, whole) {
+            return Some(Err(Left::Shape));
+        }
+        written
+    };
+    // shortcut: as for `alias_of`'s answer, the texture is used after the
+    // table's lock is let go: the title releases a texture only after the
+    // lists that name it ran.
+    match hosted(written, true) {
+        Some((copy, _)) if copy.casts().contains(&format) => Some(Ok(written)),
+        _ => Some(Err(Left::NotCastable)),
+    }
+}
+
+/// Whether `this` is a texture [`texture_at`] made for views placed in
+/// memory (not a title object).
+#[cfg(windows)]
+pub(crate) fn made_for_views(this: This) -> bool {
+    !this.is_null()
+        && resource(this)
+            .host
+            .placed
+            .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Says (once per kind of pair, at most 64 lines) that the texture the
@@ -1737,6 +1831,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         MADE_IN_PC.set(false);
+        MADE_CASTS.take();
         let texture = match texture {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
@@ -1766,6 +1861,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.casts = MADE_CASTS.take().unwrap_or_default();
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -2731,6 +2827,12 @@ impl HostTexture {
         self.flags
     }
 
+    /// The formats outside its family it was made castable to
+    /// ([`HostTexture::casts`]).
+    pub(crate) fn casts(&self) -> &[u32] {
+        &self.casts
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
@@ -2750,6 +2852,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            casts: Box::default(),
         }
     }
 
@@ -2775,6 +2878,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            casts: Box::default(),
         }
     }
 }
@@ -2883,6 +2987,10 @@ thread_local! {
     /// The last host texture this thread made went into the PC's memory
     /// (set by [`host_texture_as`], taken by [`hosted`]).
     static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The formats outside its family the last host texture this thread
+    /// made is castable to (`crate::formatviews`; set by
+    /// [`host_texture_as`], taken by [`hosted`]).
+    static MADE_CASTS: std::cell::Cell<Option<Box<[u32]>>> = const { std::cell::Cell::new(None) };
 }
 
 /// Title textures (by address) whose host copy was made in the PC's memory
@@ -3055,7 +3163,36 @@ fn host_texture_as(
         return Some(t);
     }
     let mut texture: Option<ID3D12Resource> = None;
-    let made = if reserved {
+    // A texture shaders write in a format the pair table casts
+    // (`crate::formatviews`): castable to the format it is read in, made
+    // through `ID3D12Device10` (only that creation takes castable formats).
+    // Committed: the blocks of `crate::pool` hold only textures the title
+    // fills, never one shaders write. Made as before if format views are
+    // off or the host refuses it.
+    let casts = if reserved || pc {
+        Vec::new()
+    } else {
+        crate::formatviews::casts_for(d.format, d.flags, d.sample_count)
+    };
+    let castable = if casts.is_empty() {
+        None
+    } else if crate::formatviews::on() {
+        let state = crate::host::legal_for(d.flags, crate::host::texture_state(state));
+        let made = castable_texture(&host.device, &heap, &d, state, clear_value.as_ref(), &casts);
+        if made.is_none() {
+            crate::formatviews::add(crate::formatviews::N::Failed, 1);
+        }
+        made
+    } else {
+        crate::formatviews::add(crate::formatviews::N::Off, 1);
+        None
+    };
+    let made = if let Some(t) = castable {
+        texture = Some(t);
+        crate::formatviews::add(crate::formatviews::N::Made, 1);
+        MADE_CASTS.set(Some(casts.into_boxed_slice()));
+        Ok(())
+    } else if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
         d.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0 as u32;
@@ -3108,6 +3245,91 @@ fn host_texture_as(
         });
     }
     texture
+}
+
+/// A committed texture of the host description `d` in `heap`, castable to
+/// the host formats `casts` (`crate::formatviews`), made through
+/// `ID3D12Device10`, which takes a barrier layout where the older creation
+/// takes a state: the layout the legacy state `state` is equivalent to, so
+/// that the layer's tracking of the texture in legacy states holds from the
+/// start (`crate::formatviews::layout_for`). `None` if the host refuses it
+/// or the state has no plain layout (said once each): the caller makes it
+/// as before.
+#[cfg(windows)]
+fn castable_texture(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    heap: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+    d: &ResourceDesc,
+    state: u32,
+    clear: Option<&[u32; 5]>,
+    casts: &[u32],
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    use windows::core::Interface;
+    let Some(layout) = crate::formatviews::layout_for(state) else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                desc = ?d,
+                state = format_args!("{state:#x}"),
+                "format views: a texture to be made castable starts in a state of no plain \
+                 layout; made as before, its views in another format copied into (said once; \
+                 counted)"
+            );
+        });
+        return None;
+    };
+    let device10 = device.cast::<ID3D12Device10>().ok()?;
+    // SAFETY: the description has the host layout (checked size, same
+    // fields), as in `host_texture_as`.
+    let plain = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read() };
+    let desc1 = D3D12_RESOURCE_DESC1 {
+        Dimension: plain.Dimension,
+        Alignment: plain.Alignment,
+        Width: plain.Width,
+        Height: plain.Height,
+        DepthOrArraySize: plain.DepthOrArraySize,
+        MipLevels: plain.MipLevels,
+        Format: plain.Format,
+        SampleDesc: plain.SampleDesc,
+        Layout: plain.Layout,
+        Flags: plain.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    let formats: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: a description of the host's layout, a clear value of the
+    // same (format, then color or depth and stencil), the formats as many
+    // as given; the out pointer is ours.
+    let made = unsafe {
+        device10.CreateCommittedResource3(
+            heap,
+            crate::host::not_resident(),
+            &desc1,
+            D3D12_BARRIER_LAYOUT(layout),
+            clear.map(|v| std::ptr::from_ref(v).cast()),
+            None::<&ID3D12ProtectedResourceSession>,
+            Some(&formats),
+            &mut texture,
+        )
+    };
+    match (made, texture) {
+        (Ok(()), Some(t)) => Some(t),
+        (made, _) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = ?made.err(),
+                    desc = ?d,
+                    ?casts,
+                    "format views: the host refused a castable texture; made as before, its \
+                     views in another format copied into (said once; counted)"
+                );
+            });
+            None
+        }
+    }
 }
 
 /// Updates PC-memory texture flags, counters, and periodic totals.
@@ -3602,8 +3824,9 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// frame listing, which must not count as a use; and for a cast view, whose
+/// slot may show such a texture made before the cast, `crate::draw`).
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;

@@ -159,6 +159,12 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether a draw or dispatch is being prepared (`State::bind`,
+    /// [`CastScope`]), and the title textures its views move to unordered
+    /// access meanwhile: for a view of one of them in another format that is
+    /// a view of the texture itself (`crate::formatviews`; `readable`).
+    static CAST_WRITTEN: std::cell::RefCell<(bool, Vec<usize>)> =
+        const { std::cell::RefCell::new((false, Vec::new())) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -2121,6 +2127,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _cast = CastScope::new();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -6121,9 +6128,35 @@ fn table_same() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SAME").is_some_and(|v| v == "1"))
 }
 
+/// The textures a draw or dispatch moves to unordered access
+/// ([`CAST_WRITTEN`]) are noted from its preparation's start to its end, and
+/// neither noted nor found outside it: a texture pass's read of a cast view
+/// moves the texture to the read state.
+struct CastScope;
+
+impl CastScope {
+    fn new() -> Self {
+        CAST_WRITTEN.with_borrow_mut(|(on, written)| {
+            *on = true;
+            written.clear();
+        });
+        CastScope
+    }
+}
+
+impl Drop for CastScope {
+    fn drop(&mut self) {
+        CAST_WRITTEN.with_borrow_mut(|(on, written)| {
+            *on = false;
+            written.clear();
+        });
+    }
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
+    let title_view = view;
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
@@ -6146,11 +6179,21 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             // A view the title placed, in another format, in the memory of
+            // a texture the host writes, that is a view of that texture
+            // itself (`crate::formatviews`): the texture as any view of it
+            // reads it, and no copy.
+            let cast = placed.is_some() && !crate::resource::made_for_views(*resource as This);
+            if cast {
+                cast_read(list, title_view, *resource as This);
+            }
+            // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let aliased = !cast
+                && crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             if !aliased
+                && !cast
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
             {
@@ -6174,7 +6217,10 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            // (A cast view's texture is in its state already, `cast_read`.)
+            if !cast {
+                crate::list::ensure_state(list, *resource as This, state);
+            }
             // `VICTORY_DUMP_READS=1`: textures shaders read are dumped with the targets too
             // (a pass's input written in an earlier frame, which no pass of the frame writes).
             #[cfg(feature = "diagnostics")]
@@ -6211,10 +6257,46 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+                if crate::formatviews::on() {
+                    CAST_WRITTEN.with_borrow_mut(|(on, written)| {
+                        if *on {
+                            written.push(*resource);
+                        }
+                    });
+                }
             }
         }
         _ => {}
     }
+}
+
+/// A read of `written`, a texture the host writes, through `title_view`, a
+/// view the title placed in its memory in another format that is a view of
+/// it (`crate::formatviews`, `crate::descriptor::host::placed_texture`).
+/// The texture is moved to the shader read state, as for a view of it in
+/// its own format, unless the command also writes it: its use is then the
+/// write and it stays in unordered access, as the console reads the memory
+/// as it is while the command writes it (one level written while another
+/// is read). A texture made for that memory before the cast (a slot may
+/// still show it: the title wrote the slot before the written texture was
+/// there) is brought up to date by a copy, as before.
+fn cast_read(list: &HostList, title_view: &View, written: This) {
+    use crate::formatviews::{N, add};
+    if let View::Placed(false, words, desc) = title_view {
+        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        if let Some(earlier) = crate::resource::texture_at_made(address, words)
+            && crate::resource::alias_of(earlier) == Some(written)
+            && crate::texture::alias(list, earlier, written)
+        {
+            add(N::AlsoCopied, 1);
+            crate::list::ensure_state(list, earlier, SHADER_RESOURCE);
+        }
+    }
+    if CAST_WRITTEN.with_borrow(|(on, w)| *on && w.contains(&(written as usize))) {
+        add(N::Both, 1);
+        return;
+    }
+    crate::list::ensure_state(list, written, SHADER_RESOURCE);
 }
 
 /// The pixel shaders whose draws get their slots listed

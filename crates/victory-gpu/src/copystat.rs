@@ -1282,6 +1282,7 @@ pub(crate) fn log(frames: f64) {
         crate::watch::lock_waits(frames as f64)
     );
     tracing::info!("the guards' lock per frame: {}", crate::watch::guard_lock_line(frames as f64));
+    crate::formatviews::report(frames);
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records, filling, cannot] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(

@@ -4959,11 +4959,17 @@ fn buffer_uav(
 /// `texture` in `format` (none: the texture's own). The console allows any
 /// view; the host refuses (and removes the device for) views without the
 /// resource's permission, of typed depth, and in another format than a
-/// typed resource's. A view of a typed texture in another format of its
-/// family takes the texture's format.
+/// typed resource's. A view in a format the texture was made castable to
+/// (`casts`, `crate::formatviews`) keeps it. A view of a typed texture in
+/// another format of its family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn fits(
+    texture: &ID3D12Resource,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+    casts: &[u32],
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -4998,6 +5004,9 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
         return !typeless;
+    }
+    if view != own && casts.contains(&view) {
+        return true;
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
@@ -5169,7 +5178,12 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                if !fits(
+                    texture,
+                    desc.as_mut().map(|d| &mut d.Format),
+                    false,
+                    copy.casts(),
+                ) {
                     return None;
                 }
                 // Levels on demand (`crate::tiles`): a texture made level by
@@ -5261,7 +5275,7 @@ fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -5293,7 +5307,7 @@ fn make_twinned(
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
-            if let Some(view) = placed_texture(view) {
+            if let Some(view) = placed_texture_with(view, true) {
                 return make(&view, at);
             }
             const BUFFER: u32 = 1;
@@ -5673,9 +5687,17 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view
-/// of the resource made for that memory (on first use).
+/// of the resource made for that memory (on first use); one in another
+/// format, in the memory of a texture the host writes, that the pair table
+/// casts (`crate::formatviews`), as a view of that texture itself.
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
+    placed_texture_with(view, false)
+}
+
+/// [`placed_texture`]; `making`: for the making of a slot, counted.
+fn placed_texture_with(view: &View, making: bool) -> Option<View> {
     const BUFFER: u32 = 1;
+    use crate::formatviews::{N, add};
     let View::Placed(false, resource, desc) = view else {
         return None;
     };
@@ -5683,6 +5705,27 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    // The view's format, or the description's if it names none: the view
+    // of the written texture names it, or it would read that texture's own.
+    let format = if desc[0] != 0 { desc[0] } else { resource[8] };
+    match crate::resource::cast_at(address, resource, format) {
+        Some(Ok(written)) => {
+            if making {
+                add(N::Views, 1);
+            }
+            let mut words: [u32; 10] = desc[..10].try_into().unwrap_or([0; 10]);
+            words[0] = format;
+            return Some(View::Shader(written as usize, Some(words)));
+        }
+        Some(Err(why)) if making => add(
+            match why {
+                crate::resource::Left::Shape => N::LeftShape,
+                crate::resource::Left::NotCastable => N::LeftNotCastable,
+            },
+            1,
+        ),
+        _ => {}
+    }
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
