@@ -98,6 +98,19 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether views of a texture of several levels are views of it too
+/// (`VICTORY_FORMAT_CAST_LEVELS=1`; off by default: they are copied, as
+/// before). The title builds the screen probes' light atlas (2048x64, four
+/// levels) with commands that read a level through such a view and write
+/// another: a view of the texture itself is read in the unordered access
+/// state the write needs, which D3D12 leaves undefined, and the textures
+/// flickered in play (run 312: six such reads a frame, all of that atlas).
+/// The copy reads a snapshot taken before the command, in the read state.
+pub(crate) fn levels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FORMAT_CAST_LEVELS").is_some_and(|v| v == "1"))
+}
+
 /// The barrier layout a texture made castable starts in
 /// (`CreateCommittedResource3` takes a layout, not a state), for the legacy
 /// state `state` the layer then tracks it in: the layout that state is
@@ -134,6 +147,8 @@ pub(crate) enum N {
     /// castable.
     LeftShape,
     LeftNotCastable,
+    /// ... a texture of several levels ([`levels`]).
+    LeftLevels,
     /// Per frame: the copies `crate::texture::alias` recorded.
     Copies,
     /// Per frame: reads of a cast view that also copied into the texture
@@ -142,8 +157,12 @@ pub(crate) enum N {
     /// Per frame: reads of a cast view by a command that also writes the
     /// texture (its state stays unordered access).
     Both,
+    /// Per frame: textures a command read through a cast view and its
+    /// views then moved to unordered access (read and written by it, the
+    /// read in the write's state).
+    ReadFirst,
 }
-const COUNTS: usize = 9;
+const COUNTS: usize = 11;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 pub(crate) fn add(n: N, by: u64) {
@@ -158,8 +177,8 @@ pub(crate) fn report(frames: f64) {
     tracing::info!(
         "format views (VICTORY_FORMAT_CAST, on {}): castable host textures made {}; made not \
          castable: off {}, failed {}; slots made with a cast view {}; left to the copy: shape {}, \
-         not castable {}; per frame: alias copies {:.1}, cast reads also copied {:.1}, cast reads \
-         by a command writing the texture {:.1}",
+         not castable {}, several levels {}; per frame: alias copies {:.1}, cast reads also copied {:.1}, cast reads \
+         by a command writing the texture {:.1}, cast reads then written by the command {:.1}",
         on(),
         at(N::Made),
         at(N::Off),
@@ -167,9 +186,11 @@ pub(crate) fn report(frames: f64) {
         at(N::Views),
         at(N::LeftShape),
         at(N::LeftNotCastable),
+        at(N::LeftLevels),
         per_frame(N::Copies),
         per_frame(N::AlsoCopied),
         per_frame(N::Both),
+        per_frame(N::ReadFirst),
     );
 }
 

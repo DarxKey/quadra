@@ -1620,6 +1620,11 @@ pub(crate) enum Left {
     /// The texture's host copy is not castable to the format (the host
     /// refused it so, or it was made before format views were on).
     NotCastable,
+    /// A texture of several levels (`crate::formatviews::levels`): the
+    /// title reads one level through the view while the same command
+    /// writes another, which a view of the texture itself would read in
+    /// the write's state.
+    Levels,
 }
 
 /// For a shader view placed at `address` with the resource description
@@ -1651,6 +1656,9 @@ pub(crate) fn cast_at(address: u64, desc: &[u32; 14], format: u32) -> Option<Res
         }
         if !fills(&read) || !one_texture(&read, whole) || !same_shape(w, &read, whole) {
             return Some(Err(Left::Shape));
+        }
+        if w.mip_levels > 1 && !crate::formatviews::levels() {
+            return Some(Err(Left::Levels));
         }
         written
     };

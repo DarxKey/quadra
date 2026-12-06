@@ -5721,6 +5721,7 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
             match why {
                 crate::resource::Left::Shape => N::LeftShape,
                 crate::resource::Left::NotCastable => N::LeftNotCastable,
+                crate::resource::Left::Levels => N::LeftLevels,
             },
             1,
         ),

@@ -165,6 +165,10 @@ thread_local! {
     /// a view of the texture itself (`crate::formatviews`; `readable`).
     static CAST_WRITTEN: std::cell::RefCell<(bool, Vec<usize>)> =
         const { std::cell::RefCell::new((false, Vec::new())) };
+    /// The same preparation's textures read through a cast view so far:
+    /// one its views move to unordered access after (the title's tables
+    /// list reads before writes) is read and written by the command.
+    static CAST_READ: std::cell::RefCell<Vec<(usize, [u32; 10])>> = const { std::cell::RefCell::new(Vec::new()) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -6140,6 +6144,7 @@ impl CastScope {
             *on = true;
             written.clear();
         });
+        CAST_READ.with_borrow_mut(Vec::clear);
         CastScope
     }
 }
@@ -6150,6 +6155,7 @@ impl Drop for CastScope {
             *on = false;
             written.clear();
         });
+        CAST_READ.with_borrow_mut(Vec::clear);
     }
 }
 
@@ -6258,11 +6264,22 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
                 if crate::formatviews::on() {
-                    CAST_WRITTEN.with_borrow_mut(|(on, written)| {
+                    let on = CAST_WRITTEN.with_borrow_mut(|(on, written)| {
                         if *on {
                             written.push(*resource);
                         }
+                        *on
                     });
+                    let read = if on {
+                        CAST_READ.with_borrow(|read| read.iter().find(|r| r.0 == *resource).map(|r| r.1))
+                    } else {
+                        None
+                    };
+                    if let Some(_srv) = read {
+                        crate::formatviews::add(crate::formatviews::N::ReadFirst, 1);
+                        #[cfg(feature = "diagnostics")]
+                        read_first_said(*resource, _srv, view);
+                    }
                 }
             }
         }
@@ -6292,11 +6309,49 @@ fn cast_read(list: &HostList, title_view: &View, written: This) {
             crate::list::ensure_state(list, earlier, SHADER_RESOURCE);
         }
     }
-    if CAST_WRITTEN.with_borrow(|(on, w)| *on && w.contains(&(written as usize))) {
+    let (on, both) = CAST_WRITTEN.with_borrow(|(on, w)| (*on, w.contains(&(written as usize))));
+    if both {
         add(N::Both, 1);
         return;
     }
+    if on {
+        let srv = match title_view {
+            View::Placed(_, _, desc) => desc[..10].try_into().unwrap_or([0; 10]),
+            _ => [0; 10],
+        };
+        CAST_READ.with_borrow_mut(|read| read.push((written as usize, srv)));
+    }
     crate::list::ensure_state(list, written, SHADER_RESOURCE);
+}
+
+/// Says once per texture (at most 32) that a command read it through a cast
+/// view and writes it: its shape, the read view's words and the write's.
+#[cfg(feature = "diagnostics")]
+fn read_first_said(resource: usize, srv: [u32; 10], uav: &View) {
+    static SAID: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.len() >= 32 || said.contains(&resource) {
+            return;
+        }
+        said.push(resource);
+    }
+    let shape = crate::resource::host_resource(resource as This).map(|t| {
+        // SAFETY: a live resource.
+        let d = unsafe { t.GetDesc() };
+        (d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Dimension.0)
+    });
+    let uav = match uav {
+        View::Unordered(_, _, desc) => *desc,
+        _ => None,
+    };
+    tracing::info!(
+        texture = format_args!("{resource:#x}"),
+        ?shape,
+        ?srv,
+        ?uav,
+        "format views: a command reads a texture through a cast view and writes it (width, height, depth or layers, levels, dimension; the read view's words; the write's)"
+    );
 }
 
 /// The pixel shaders whose draws get their slots listed
